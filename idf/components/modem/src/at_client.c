@@ -243,6 +243,10 @@ at_result_t at_command(const char *cmd, char *resp, size_t resp_cap, uint32_t ti
     at_result_t result = AT_RESULT_TIMEOUT;
     char line[AT_LINE_MAX];
 
+    /* ML307A 等模组先回 OK、再隔几百毫秒才吐数据行：OK 后继续收尾随行，
+     * 静默窗口过了才算完，否则数据行会滑进下一条命令的应答里造成错位。 */
+#define AT_OK_DRAIN_MS 400
+
     while (now_ms() < deadline) {
         int64_t remain = deadline - now_ms();
         if (!read_line(line, sizeof(line), (uint32_t)remain)) {
@@ -252,6 +256,22 @@ at_result_t at_command(const char *cmd, char *resp, size_t resp_cap, uint32_t ti
 
         if (strcmp(line, "OK") == 0) {
             result = AT_RESULT_OK;
+            int64_t drain_until = now_ms() + AT_OK_DRAIN_MS;
+            while (1) {
+                if (!read_line(line, sizeof(line),
+                               (uint32_t)(drain_until - now_ms() > 0 ? drain_until - now_ms() : 1))) {
+                    break;
+                }
+                append_resp(resp, resp_cap, line);
+                if (strstr(line, "ERROR")) {
+                    result = AT_RESULT_ERROR;
+                    break;
+                }
+                /* OK 后尾随的主动上报照常交给 at_reader，不丢短信 */
+                if (strcmp(line, "OK") != 0) {
+                    urc_defer(line);
+                }
+            }
             break;
         }
         if (strstr(line, "ERROR")) {
@@ -262,6 +282,7 @@ at_result_t at_command(const char *cmd, char *resp, size_t resp_cap, uint32_t ti
         urc_defer(line);
     }
 
+#undef AT_OK_DRAIN_MS
     at_log_xfer(cmd, resp ? resp : "", result);
     at_unlock();
     return result;

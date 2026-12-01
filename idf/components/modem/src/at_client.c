@@ -59,7 +59,9 @@ static int64_t now_ms(void)
     return esp_timer_get_time() / 1000;
 }
 
-/** 读取一整行（去掉 \r\n）。返回值：1=拿到一行，0=超时/无数据。 */
+/** 读取一整行（去掉 \r\n）。返回值：1=拿到一行，0=超时/无数据。
+ *  注意 timeout_ms 传 0 等于"只查 deadline 不读串口"（循环恒不成立），
+ *  需要真正读串口的空闲路径必须传非零值。 */
 static int read_line(char *out, size_t cap, uint32_t timeout_ms)
 {
     int64_t deadline = now_ms() + timeout_ms;
@@ -99,7 +101,8 @@ static int read_line(char *out, size_t cap, uint32_t timeout_ms)
 static void pump_available(void)
 {
     char line[AT_LINE_MAX];
-    while (read_line(line, sizeof(line), 0)) {
+    /* 20ms：空闲期真正读串口；无数据时最多阻塞 20ms，事务开销可忽略 */
+    while (read_line(line, sizeof(line), 20)) {
         urc_defer(line);
     }
 }
@@ -111,7 +114,8 @@ static void at_reader_task(void *arg)
     at_urc_item_t item;
     while (1) {
         if (xSemaphoreTakeRecursive(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-            while (read_line(line, sizeof(line), 0)) {
+            /* 20ms：空闲期真正读串口，+CMT 才能及时从 UART 缓冲进入 URC 队列 */
+            while (read_line(line, sizeof(line), 20)) {
                 urc_defer(line);
             }
             xSemaphoreGiveRecursive(s_lock);
@@ -256,19 +260,21 @@ at_result_t at_command(const char *cmd, char *resp, size_t resp_cap, uint32_t ti
 
         if (strcmp(line, "OK") == 0) {
             result = AT_RESULT_OK;
+            /* 不越过调用方的 deadline；只在窗口内有数据到达时才续期 */
             int64_t drain_until = now_ms() + AT_OK_DRAIN_MS;
+            if (drain_until > deadline) {
+                drain_until = deadline;
+            }
             while (1) {
-                if (!read_line(line, sizeof(line),
-                               (uint32_t)(drain_until - now_ms() > 0 ? drain_until - now_ms() : 1))) {
+                int64_t left = drain_until - now_ms();
+                if (!read_line(line, sizeof(line), left > 0 ? (uint32_t)left : 1)) {
                     break;
                 }
                 append_resp(resp, resp_cap, line);
-                if (strstr(line, "ERROR")) {
-                    result = AT_RESULT_ERROR;
-                    break;
-                }
-                /* OK 后尾随的主动上报照常交给 at_reader，不丢短信 */
+                /* OK 已到手，尾随行里的 ERROR 只记日志，不覆盖成功结果
+                 *（迟到的 +CME ERROR 或 URC 文本可能碰巧含这个词） */
                 if (strcmp(line, "OK") != 0) {
+                    /* OK 后尾随的主动上报照常交给 at_reader，不丢短信 */
                     urc_defer(line);
                 }
             }

@@ -248,8 +248,12 @@ at_result_t at_command(const char *cmd, char *resp, size_t resp_cap, uint32_t ti
     char line[AT_LINE_MAX];
 
     /* ML307A 等模组先回 OK、再隔几百毫秒才吐数据行：OK 后继续收尾随行，
-     * 静默窗口过了才算完，否则数据行会滑进下一条命令的应答里造成错位。 */
+     * 否则数据行会滑进下一条命令的应答里造成错位。
+     * 只对「会返回数据行」的命令这么做——调用方要应答（resp 非空）或查询类（含 '?'）。
+     * 没有尾随行时这段会一直等到窗口结束，设置类命令（at_command_ok，占绝大多数）
+     * 全量多等 400ms 会让初始化序列和每轮守护查询都白白变慢。 */
 #define AT_OK_DRAIN_MS 400
+    const bool want_payload = (resp && resp_cap) || strchr(cmd, '?') != NULL;
 
     while (now_ms() < deadline) {
         int64_t remain = deadline - now_ms();
@@ -260,7 +264,10 @@ at_result_t at_command(const char *cmd, char *resp, size_t resp_cap, uint32_t ti
 
         if (strcmp(line, "OK") == 0) {
             result = AT_RESULT_OK;
-            /* 不越过调用方的 deadline；只在窗口内有数据到达时才续期 */
+            if (!want_payload) {
+                break;
+            }
+            /* 不越过调用方的 deadline；窗口内没等到新行就结束，不再续期 */
             int64_t drain_until = now_ms() + AT_OK_DRAIN_MS;
             if (drain_until > deadline) {
                 drain_until = deadline;

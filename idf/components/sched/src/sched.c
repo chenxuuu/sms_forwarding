@@ -346,8 +346,13 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
     }
 
     bool switched = false;
+    bool busy_held = false;
     if (!target_active) {
         log_line("定时任务：切换 eSIM 到「%s」（%s）后执行保号", target_name, t->esim_iccid);
+        /* 切卡全程（含切回）自管模组复位与驻网等待：请网络守护暂停自愈，
+         * 避免它在切卡窗口里升级到软/硬重启与本流程互踩（真机实测教训） */
+        modem_busy_begin();
+        busy_held = true;
         if (!esim_switch_to(t->esim_iccid)) {
             char why[128];
             snprintf(why, sizeof(why), "%s", esim_last_error());
@@ -356,6 +361,7 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
                 log_line("定时任务：切卡失败，尝试切回原卡「%s」", orig_name);
                 esim_switch_to(orig_iccid);
             }
+            modem_busy_end();
             snprintf(detail, cap, "切换到目标 eSIM「%s」失败：%s，已中止（未在错的卡上执行）",
                      target_name, why[0] ? why : "驻网超时");
             return -1;
@@ -393,6 +399,9 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
         snprintf(tail, sizeof(tail), "；按任务设置留在目标卡「%s」", target_name);
     }
     snprintf(detail, cap, "eSIM「%s」：%s%s", target_name, action, tail);
+    if (busy_held) {
+        modem_busy_end();
+    }
     return ok ? 1 : 0;
 }
 

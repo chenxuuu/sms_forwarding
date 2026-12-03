@@ -5,6 +5,8 @@ on:
     paths:
       - 'code/**'
   pull_request:
+    paths:
+      - 'code/**'
   workflow_dispatch:
 
 jobs:

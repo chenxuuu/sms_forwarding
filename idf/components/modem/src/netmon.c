@@ -296,6 +296,8 @@ static void netmon_task(void *arg)
     int weak = 0;           /* 已注册但 CSQ=99 的连续次数 */
     bool flight_logged = false;
     bool busy_logged = false; /* 已记过「模组忙，守护暂停」日志 */
+    int64_t busy_since = 0;   /* 独占窗口起始时刻（秒），0 表示当前不在窗口内 */
+    bool busy_timeout_logged = false; /* 已记过「窗口超时放行」日志 */
     bool alerted = false;   /* 已发过"无法重连"通知（避免重复打扰） */
     int64_t offline_up = 0; /* 掉线起点的 uptime（秒），0 表示当前在线 */
     time_t offline_wall = 0;
@@ -356,6 +358,8 @@ static void netmon_task(void *arg)
             round = 0;
             weak = 0;
             busy_logged = false;
+            busy_since = 0;
+            busy_timeout_logged = false;
             offline_up = 0;
             offline_wall = 0;
             air_hold_reset();
@@ -394,18 +398,34 @@ static void netmon_task(void *arg)
         }
 
         /* 切卡等模组独占操作进行中：其流程自管复位与驻网等待，
-         * 守护此时升级自愈（尤其 EN 断电）只会互踩，本轮不介入 */
+         * 守护此时升级自愈（尤其 EN 断电）只会互踩，本轮不介入；
+         * 但窗口超 5 分钟未释放（调用方异常退出、任务被看门狗重启等）按卡死处理、
+         * 放行自愈：宁可偶尔互踩，也不能让守护永久躺平 */
         if (modem_busy()) {
-            if (!busy_logged) {
-                log_line("模组正忙（切卡等操作进行中），守护暂停自愈");
-                busy_logged = true;
+            int64_t now_s = esp_timer_get_time() / 1000000;
+            if (busy_since == 0) {
+                busy_since = now_s;
             }
-            vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
-            continue;
-        }
-        if (busy_logged) {
-            log_line("模组操作已结束，守护恢复自愈");
-            busy_logged = false;
+            if (now_s - busy_since <= 300) {
+                if (!busy_logged) {
+                    log_line("模组正忙（切卡等操作进行中），守护暂停自愈");
+                    busy_logged = true;
+                }
+                vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
+                continue;
+            }
+            if (!busy_timeout_logged) {
+                log_line("独占窗口超 5 分钟未释放，按异常处理，放行自愈");
+                busy_timeout_logged = true;
+            }
+            /* 落穿到下面的自愈流程 */
+        } else {
+            busy_since = 0;
+            busy_timeout_logged = false;
+            if (busy_logged) {
+                log_line("模组操作已结束，守护恢复自愈");
+                busy_logged = false;
+            }
         }
         s_registered = false;
         modem_set_ready(false);

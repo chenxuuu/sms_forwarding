@@ -307,8 +307,9 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
 
     esim_profile_t *list = calloc(ESIM_MAX_PROFILES, sizeof(*list));
     if (!list) {
+        /* 内存不足是偶发原因，按可短重试处理 */
         snprintf(detail, cap, "内存不足，无法读取 eSIM 配置列表，已中止");
-        return -2;
+        return -1;
     }
     char eid[40] = {0};
     int count = -1;
@@ -444,44 +445,64 @@ static void sched_loop(void *arg)
                 ok = run_once(&t, detail, sizeof(detail));
             }
 
+            log_line("定时任务 #%d 执行后栈最低剩余水位：%u 字节", i + 1,
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
+
             time_t done = time(NULL);
             int64_t next_at = 0;
             bool abort_retry = false;
+            bool stale = false;
             lock();
-            s_tasks[i].last = (int64_t)done;
-            if (rc == -1 && s_abort_retry[i] < SCHED_ESIM_ABORT_RETRY_MAX) {
-                /* 保号动作根本没执行（切卡/驻网/读卡偶发失败）：1 小时后重试，
-                 * 不让一次偶发失败把整个循环周期（可能几十天）空转掉 */
-                s_abort_retry[i]++;
-                next_at = (int64_t)done + SCHED_ESIM_ABORT_RETRY_S;
-                s_tasks[i].next = next_at;
-                s_tasks[i].enabled = true;
-                abort_retry = true;
+            /* 执行最长可达数分钟且全程不持锁，期间任务可能被网页增删改：
+             * 删除是数组左移、新增是往尾部追加，按下标直接回写会写到别的任务头上。
+             * 回写前先比对快照的身份字段（计划时间/类型/循环/目标卡），对不上就
+             * 当作已被用户改动，整段排期回写跳过。只改号码/内容等执行参数的编辑
+             * 不动这几个字段，回写照常，且不会覆盖用户的新参数。 */
+            if (i >= s_count || s_tasks[i].next != t.next || s_tasks[i].type != t.type ||
+                s_tasks[i].repeat_days != t.repeat_days ||
+                strcmp(s_tasks[i].esim_iccid, t.esim_iccid) != 0) {
+                stale = true;
             } else {
-                if (rc >= 0 || rc == -1) {
-                    s_abort_retry[i] = 0; /* 已真正执行，或短重试次数用尽回落正常周期 */
-                }
-                if (s_tasks[i].repeat_days > 0) {
-                    int64_t step = (int64_t)s_tasks[i].repeat_days * 86400;
-                    int64_t next = s_tasks[i].next + step;
-                    while (next <= (int64_t)done) {
-                        next += step; /* 错过的周期不补跑，避免一次性连发 */
-                    }
-                    s_tasks[i].next = next;
+                s_tasks[i].last = (int64_t)done;
+                if (rc == -1 && s_abort_retry[i] < SCHED_ESIM_ABORT_RETRY_MAX) {
+                    /* 保号动作根本没执行（切卡/驻网/读卡偶发失败）：1 小时后重试，
+                     * 不让一次偶发失败把整个循环周期（可能几十天）空转掉 */
+                    s_abort_retry[i]++;
+                    next_at = (int64_t)done + SCHED_ESIM_ABORT_RETRY_S;
+                    s_tasks[i].next = next_at;
                     s_tasks[i].enabled = true;
-                    next_at = next;
+                    abort_retry = true;
                 } else {
-                    s_tasks[i].next = 0;
-                    s_tasks[i].enabled = false;
+                    s_abort_retry[i] = 0; /* 含 rc == -2：累积计数不带进下个周期 */
+                    if (s_tasks[i].repeat_days > 0) {
+                        int64_t step = (int64_t)s_tasks[i].repeat_days * 86400;
+                        int64_t next = s_tasks[i].next + step;
+                        while (next <= (int64_t)done) {
+                            next += step; /* 错过的周期不补跑，避免一次性连发 */
+                        }
+                        s_tasks[i].next = next;
+                        s_tasks[i].enabled = true;
+                        next_at = next;
+                    } else {
+                        s_tasks[i].next = 0;
+                        s_tasks[i].enabled = false;
+                    }
                 }
+                persist_locked();
             }
-            persist_locked();
             unlock();
+            if (stale) {
+                log_line("定时任务 #%d 执行期间已被修改或删除，跳过排期回写", i + 1);
+            }
 
             char when[32];
             fmt_time((int64_t)done, when, sizeof(when));
             char body[720];
-            if (abort_retry) {
+            if (stale) {
+                snprintf(body, sizeof(body),
+                         "任务 #%d（%s）\n%s\n执行时间: %s\n任务在执行期间已被修改或删除，本次结果未回写排期",
+                         i + 1, type_name(t.type), detail, when);
+            } else if (abort_retry) {
                 char nx[32];
                 fmt_time(next_at, nx, sizeof(nx));
                 snprintf(body, sizeof(body),

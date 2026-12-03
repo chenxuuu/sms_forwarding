@@ -871,7 +871,9 @@ void modem_busy_end(void)
 {
     int prev = __atomic_fetch_sub(&s_busy_count, 1, __ATOMIC_SEQ_CST);
     if (prev <= 0) {
-        __atomic_store_n(&s_busy_count, 0, __ATOMIC_SEQ_CST);
+        /* 没配对的 end：把误减的 1 原子加回。用加回而不是强设 0——
+         * 强设 0 会踩掉恰好在此刻并发 begin 的计数 */
+        __atomic_add_fetch(&s_busy_count, 1, __ATOMIC_SEQ_CST);
         log_line("modem_busy_end 在计数为 0 时被调用，begin/end 可能不配对");
     }
 }

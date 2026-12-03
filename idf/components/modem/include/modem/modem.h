@@ -34,6 +34,15 @@ bool modem_init_done(void);
 /** 供网络守护更新就绪状态（重连成功/确认掉线时调用）。 */
 void modem_set_ready(bool ready);
 
+/**
+ * 模组独占操作窗口（切卡等自管复位与驻网等待的流程）：计数式，可嵌套。
+ * 窗口内网络守护暂停自愈升级（射频重启/软重启/硬重启），避免与操作流程互踩；
+ * begin/end 必须成对，窗口最长应控制在几分钟内。
+ */
+void modem_busy_begin(void);
+void modem_busy_end(void);
+bool modem_busy(void);
+
 /* ---- 基站连接状态（网络守护维护）---- */
 
 typedef struct {

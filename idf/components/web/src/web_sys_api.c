@@ -332,7 +332,9 @@ esp_err_t handler_tasks(httpd_req_t *req)
     if (web_form_get(body, "url", val, sizeof(val))) {
         snprintf(t.url, sizeof(t.url), "%s", val);
     }
+    size_t iccid_len = 0;
     if (web_form_get(body, "esim_iccid", val, sizeof(val))) {
+        iccid_len = strlen(val);
         snprintf(t.esim_iccid, sizeof(t.esim_iccid), "%s", val);
     }
     char restore_s[8] = {0};
@@ -350,6 +352,9 @@ esp_err_t handler_tasks(httpd_req_t *req)
     }
     if (t.esim_iccid[0] && strlen(t.esim_iccid) < 10) {
         esim_id_ok = false;
+    }
+    if (iccid_len >= sizeof(t.esim_iccid)) {
+        esim_id_ok = false; /* 超长直接拒绝，避免被字段宽度静默截断后执行时才报「不在卡内」 */
     }
 
     if (t.type != SCHED_TYPE_SMS && t.type != SCHED_TYPE_PING && t.type != SCHED_TYPE_HTTP) {

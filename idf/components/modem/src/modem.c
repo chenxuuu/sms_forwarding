@@ -829,6 +829,25 @@ void modem_set_ready(bool ready)
     s_ready = ready;
 }
 
+static volatile int s_busy_count;
+
+void modem_busy_begin(void)
+{
+    s_busy_count++;
+}
+
+void modem_busy_end(void)
+{
+    if (s_busy_count > 0) {
+        s_busy_count--;
+    }
+}
+
+bool modem_busy(void)
+{
+    return s_busy_count > 0;
+}
+
 const char *modem_model(void)
 {
     return s_model;

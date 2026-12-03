@@ -76,7 +76,10 @@ jobs:
           EOF
           cat latest.json
 
+      # 只在 master 推送（或手动触发）时发布；PR 上只做编译验证，
+      # 否则任何一个改 idf/ 的 PR 都会把 latest 这个正式更新通道覆盖掉。
       - name: 上传到 Release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest

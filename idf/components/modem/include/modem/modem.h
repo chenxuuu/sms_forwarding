@@ -35,13 +35,26 @@ bool modem_init_done(void);
 void modem_set_ready(bool ready);
 
 /**
- * 模组独占操作窗口（切卡等自管复位与驻网等待的流程）：计数式，可嵌套。
- * 窗口内网络守护暂停自愈升级（射频重启/软重启/硬重启），避免与操作流程互踩；
- * begin/end 必须成对，窗口最长应控制在几分钟内。
+ * 模组独占操作窗口（切卡等自管复位与驻网等待的流程）：计数式，
+ * modem_busy() 为「计数 > 0」。窗口内网络守护暂停自愈升级
+ * （射频重启/软重启/硬重启），避免与操作流程互踩。
+ * - begin/end 必须成对；计数用原子操作增减，允许 begin 与 end 分处不同任务
+ *   （如 Web 切换在异步任务 begin、其复位任务 end）；end 在计数为 0 时被调用
+ *   会记一行日志，便于排查配对错误。
+ * - try_begin：计数为 0 才 +1 并返回 true，已有窗口在跑返回 false。上层流程
+ *   （sched 定时切卡 / Web 手动切换）用它互斥：同一时刻只允许一个切卡流程，
+ *   拿到 false 的一方直接放弃/稍后重试，不要再 begin 叠一层。
+ * - kick：长流程在等待循环里刷新心跳（begin 自带一次）。守护只看「距最后
+ *   一次心跳多久」判卡死，与流程总时长解耦——正常长流程不会被误放行，
+ *   真卡死（持有方异常退出、end 没执行）也能被及时识别。
  */
 void modem_busy_begin(void);
+bool modem_busy_try_begin(void);
 void modem_busy_end(void);
+void modem_busy_kick(void);
 bool modem_busy(void);
+/** 窗口在跑、但心跳已超过 120 秒未刷新：视为持有方卡死。 */
+bool modem_busy_stalled(void);
 
 /* ---- 基站连接状态（网络守护维护）---- */
 

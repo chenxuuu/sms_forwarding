@@ -48,8 +48,14 @@ static void esim_async(web_async_ctx_t *ctx, sbuf_t *out, const char **content_t
     }
     if (strcmp(ctx->arg3, "enable") == 0) {
         int ecc = -1;
-        /* 切卡 + 随后的软重启驻网期间请网络守护暂停自愈（与 sched 切卡同理） */
-        modem_busy_begin();
+        /* 切卡 + 随后的软重启驻网期间请网络守护暂停自愈（与 sched 切卡同理）；
+         * 用 try_begin 与定时切卡互斥：已有切卡流程在跑就直接拒绝，
+         * 两个流程同时切卡/复位同一模组必然互撞 */
+        if (!modem_busy_try_begin()) {
+            sbuf_append(out, "{\"success\":false,\"message\":\"正在执行其它切卡操作，请稍后重试\"}");
+            log_line("eSIM 切换被拒绝：已有切卡流程在进行中");
+            return;
+        }
         /* 先按「带刷新」切；有的模组会回 CAT busy（5），再按不带刷新重试 */
         esim_err_t e = esim_enable_profile(ctx->arg1, true, &ecc);
         if (e == ESIM_ERR_CARD && ecc == 5) {

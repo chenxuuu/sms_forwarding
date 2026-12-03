@@ -267,6 +267,7 @@ static bool run_once(const sched_task_t *t, char *detail, size_t cap)
 static bool wait_modem_ready(int timeout_s)
 {
     for (int waited = 0; waited < timeout_s; waited += 5) {
+        modem_busy_kick(); /* 独占窗口心跳：等再久也不被守护误判卡死 */
         if (modem_ready()) {
             return true;
         }
@@ -350,8 +351,13 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
     if (!target_active) {
         log_line("定时任务：切换 eSIM 到「%s」（%s）后执行保号", target_name, t->esim_iccid);
         /* 切卡全程（含切回）自管模组复位与驻网等待：请网络守护暂停自愈，
-         * 避免它在切卡窗口里升级到软/硬重启与本流程互踩（真机实测教训） */
-        modem_busy_begin();
+         * 避免它在切卡窗口里升级到软/硬重启与本流程互踩（真机实测教训）。
+         * 用 try_begin 与 Web 手动切换互斥：同一时刻只允许一个切卡流程，
+         * 已有流程在跑就跳过本轮（按偶发中止走短重试）。 */
+        if (!modem_busy_try_begin()) {
+            snprintf(detail, cap, "另一个切卡流程正在进行，本轮跳过（未在任何卡上执行）");
+            return -1;
+        }
         busy_held = true;
         if (!esim_switch_to(t->esim_iccid)) {
             char why[128];
@@ -372,7 +378,9 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
     }
 
     char action[240] = {0};
+    modem_busy_kick(); /* 动作本身有界（短信/Ping/HTTP 各自超时 <120 秒），前后各续一次心跳 */
     bool ok = run_once(t, action, sizeof(action));
+    modem_busy_kick();
 
     char tail[200] = {0};
     if (switched && t->esim_restore) {

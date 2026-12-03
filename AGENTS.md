@@ -34,6 +34,11 @@ python tools/serial_capture.py COM3 60  # 抓日志（直接 monitor/开串口�
 - **短信 URC 依赖 +CNMI**：ML307Y 在 `AT+CFUN=1` 后约 8 秒（SIM 重新 READY）会把 `+CNMI` 清回
   `0,0,0,0,0`，此后一条 `+CMT` 都不报。`rf_cycle()` 必须等 SIM READY 再多等 3 秒才下发，
   `netmon` 每轮用 `AT+CNMI?` 兜底复核（见 `modem_sms_config_check()`）。
+- **AT 串口读行**：`read_line()` 的超时传 0 等于一次都不读（`while (now_ms() < deadline)` 恒假），
+  空闲期那两个循环必须传非零（现为 20ms），否则 `+CMT` 要等下一条命令事务开始才被捞出来。
+  `at_command()` 拿到 `OK` 后只对「会返回数据行」的命令（调用方给了 resp，或命令含 `?`）
+  再等 400ms 静默窗口——ML307A 先回 OK 再吐数据行，不这么做会错位到下一条命令；
+  设置类命令不等待，否则每条都白慢 400ms。
 - **Web 接口按资源分文件**：处理器分别在 `web_sms_api.c`（发短信/PDU 解码）、`web_query_api.c`
   （查询/原始 AT）、`web_modem_api.c`（保号/飞行模式/重启/自检）、`web_sys_api.c`（WiFi/系统/测试/定时任务）、
   `web_ota_api.c`、`web_esim_api.c`；共用工具在 `web_json.c` / `web_at.c`，声明统一写 `web_internal.h`。

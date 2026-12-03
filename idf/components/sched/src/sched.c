@@ -19,8 +19,10 @@
 #define SCHED_NS "sms_task"
 #define SCHED_POLL_MS 20000
 #define SCHED_RETRY_GAP_MS 30000
-/* 切卡后等驻网的最长秒数：外卡漫游附着可能要几分钟（见 docs/esim-plan.md §10.5） */
-#define SCHED_ESIM_REG_WAIT_S 180
+/* 切卡后等驻网的最长秒数（软重启内部另有约 90 秒）：外卡漫游附着方差很大，
+ * 真机实测出现过软重启等待 + 本等待（旧值 180 秒）合计约 4.5 分钟仍未附着
+ * （2026-12-03 Lyca 漫游），故放宽到 300 秒；有独占窗口心跳兜底，等久无副作用 */
+#define SCHED_ESIM_REG_WAIT_S 300
 /* 切卡类任务在「还没真正执行保号」就中止时（切卡失败/驻网超时/模组忙），
  * 不等整个循环周期，1 小时后自动重试，最多 3 次，避免一次偶发失败就错过保号窗口 */
 #define SCHED_ESIM_ABORT_RETRY_MAX 3
@@ -276,9 +278,19 @@ static bool wait_modem_ready(int timeout_s)
     return modem_ready();
 }
 
-/* 切换到指定 profile 并软重启模组等驻网；失败时 esim_last_error() 有原因 */
+/* 最近一次 esim_switch_to 的失败原因：启用失败取 esim_last_error()，
+ * 驻网超时由本文件写明（esim_last_error() 在该路径下只是泛化的「未知错误」） */
+static char s_switch_why[128];
+
+static const char *switch_why(void)
+{
+    return s_switch_why[0] ? s_switch_why : esim_last_error();
+}
+
+/* 切换到指定 profile 并软重启模组等驻网；失败原因用 switch_why() 取 */
 static bool esim_switch_to(const char *iccid)
 {
+    s_switch_why[0] = '\0';
     int ecc = -1;
     esim_err_t e = esim_enable_profile(iccid, true, &ecc);
     if (e == ESIM_ERR_CARD && ecc == 5) {
@@ -286,10 +298,16 @@ static bool esim_switch_to(const char *iccid)
         e = esim_enable_profile(iccid, false, &ecc);
     }
     if (e != ESIM_OK) {
+        snprintf(s_switch_why, sizeof(s_switch_why), "%s", esim_last_error());
         return false;
     }
     modem_soft_reset(90000);
-    return wait_modem_ready(SCHED_ESIM_REG_WAIT_S);
+    if (!wait_modem_ready(SCHED_ESIM_REG_WAIT_S)) {
+        snprintf(s_switch_why, sizeof(s_switch_why), "切换后驻网超时（%d 秒内未注册）",
+                 SCHED_ESIM_REG_WAIT_S);
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -361,7 +379,7 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
         busy_held = true;
         if (!esim_switch_to(t->esim_iccid)) {
             char why[128];
-            snprintf(why, sizeof(why), "%s", esim_last_error());
+            snprintf(why, sizeof(why), "%s", switch_why());
             /* 切换/驻网失败时尽力切回原卡，避免设备停在一张没驻网的卡上收不到短信 */
             if (orig_iccid[0] && strcmp(orig_iccid, t->esim_iccid) != 0) {
                 log_line("定时任务：切卡失败，尝试切回原卡「%s」", orig_name);
@@ -389,7 +407,7 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
             if (!restored) {
                 /* 切回失败后果最重（设备停在保号卡上收不到原卡短信），多给一次机会 */
                 log_line("定时任务：切回原卡「%s」失败，15 秒后重试一次：%s",
-                         orig_name, esim_last_error());
+                         orig_name, switch_why());
                 vTaskDelay(pdMS_TO_TICKS(15000));
                 restored = esim_switch_to(orig_iccid);
             }
@@ -398,7 +416,7 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
             } else {
                 snprintf(tail, sizeof(tail), "；警告：切回原卡「%s」失败，请到 eSIM 页手动切回",
                          orig_name);
-                log_line("定时任务：切回原卡「%s」重试后仍失败：%s", orig_name, esim_last_error());
+                log_line("定时任务：切回原卡「%s」重试后仍失败：%s", orig_name, switch_why());
             }
         } else {
             snprintf(tail, sizeof(tail), "；警告：执行前没有启用的配置，未能切回");

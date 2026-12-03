@@ -47,7 +47,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | `webUser` / `webPass` | 管理账号（留空恢复默认 `admin/admin123`） |
 | `mailEnabled` | 邮件通道开关：`on`/`off`（不传则保持原值） |
 | `smtpServer` / `smtpPort` / `smtpUser` / `smtpPass` / `smtpSendTo` | 邮件通知 |
-| `adminPhone` | 管理员号码（可下发 `SMS:`/`RESET`/`RESETPASS` 命令） |
+| `adminPhone` | 管理员号码（可下发 `SMS:`/`RESET`/`RESETPASS`/`SWITCH:` 命令） |
 | `selfPhone` | 本机（SIM 卡）号码，用于通知文案与 `{self_phone}` 模版变量；留空则每次启动尝试 `AT+CNUM` 自动获取 |
 | `numberBlackList` | 号码黑名单，换行分隔 |
 | `operatorMode` | 选网模式：0=自动（默认）/ 1=手动 |

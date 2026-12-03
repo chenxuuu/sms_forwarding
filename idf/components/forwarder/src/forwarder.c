@@ -1,5 +1,6 @@
 #include "forwarder/forwarder.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "esim/esim.h"
 #include "modem/modem.h"
 #include "modem/sms_assembler.h"
 #include "notify/notify.h"
@@ -27,6 +29,223 @@ typedef struct {
 } sms_event_t;
 
 static QueueHandle_t s_queue;
+
+/* SWITCH 切卡后等驻网的最长秒数，与 sched 定时切卡一致（漫游附着方差大） */
+#define ADMIN_SWITCH_REG_WAIT_S 300
+
+/* 独占窗口内等驻网：每 5 秒续一次心跳，守护不会误判卡死 */
+static bool admin_wait_registered(int timeout_s)
+{
+    int waited = 0;
+    while (waited < timeout_s) {
+        modem_busy_kick();
+        if (modem_ready()) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        waited += 5;
+    }
+    modem_busy_kick();
+    return modem_ready();
+}
+
+/* 大小写不敏感的前缀匹配（英文命令用：switch:/Switch: 都认） */
+static bool starts_with_ci(const char *s, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    for (size_t i = 0; i < n; i++) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 命中英文切卡命令前缀时返回参数指针：SWITCH: / switch: / SWITCH：(全角冒号) 都认 */
+static const char *switch_arg(const char *cmd)
+{
+    if (starts_with_ci(cmd, "SWITCH:")) {
+        return cmd + strlen("SWITCH:");
+    }
+    if (starts_with_ci(cmd, "SWITCH") && strncmp(cmd + strlen("SWITCH"), "：", 3) == 0) {
+        return cmd + strlen("SWITCH") + 3; /* 全角冒号是 3 字节 UTF-8 */
+    }
+    return NULL;
+}
+
+/* 把配置列表排成带序号的文本（序号即 SWITCH 的参数，与网页 eSIM 页顺序一致） */
+static void format_profile_list(char *buf, size_t cap, const esim_profile_t *list, int count)
+{
+    int n = 0;
+    for (int i = 0; i < count && n >= 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, "%d. %s（%s）%s\n", i + 1, list[i].name,
+                      list[i].iccid, list[i].state == 1 ? " [当前]" : "");
+    }
+}
+
+static bool iccid_ends_with(const char *iccid, const char *suffix)
+{
+    size_t a = strlen(iccid), b = strlen(suffix);
+    return b > 0 && b <= a && strcmp(iccid + a - b, suffix) == 0;
+}
+
+/**
+ * SWITCH 命令：远程切换 eSIM 配置，切完停在新卡上、不自动切回。
+ * 目标按「序号 / ICCID」定位（ICCID 完整或后 4 位）——不按运营商名切（会重复、记不住）。
+ * 不带参数（只发 SWITCH）时回执一份带序号的 ICCID 与运营商对照列表，照着发即可。
+ * 整个过程持有模组独占窗口，与定时切卡/网页切卡互斥；
+ * 结果走 notify_system() 回执（与 RESETPASS 一致，不另发短信）。
+ */
+static void handle_switch_command(const char *arg)
+{
+    char target[ESIM_NAME_MAX + 32];
+    snprintf(target, sizeof(target), "%s", arg);
+    util_trim(target);
+    bool list_only = (target[0] == '\0');
+    if (!modem_busy_try_begin()) {
+        log_line("SWITCH 命令：模组正忙（其它切卡流程进行中），拒绝执行");
+        notify_system("切卡命令失败", "模组正忙（其它切卡流程进行中），请稍后再试");
+        return;
+    }
+
+    esim_profile_t *list = calloc(ESIM_MAX_PROFILES, sizeof(esim_profile_t));
+    if (!list) {
+        modem_busy_end();
+        notify_system("切卡命令失败", "内存不足，无法读取 eSIM 配置列表");
+        return;
+    }
+    char eid[40] = {0};
+    int count = -1;
+    esim_read_all(eid, sizeof(eid), list, ESIM_MAX_PROFILES, &count);
+    if (count < 0) {
+        char body[256];
+        snprintf(body, sizeof(body), "读取 eSIM 配置失败：%s", esim_last_error());
+        log_line("SWITCH 命令：%s", body);
+        notify_system("切卡命令失败", body);
+        free(list);
+        modem_busy_end();
+        return;
+    }
+
+    if (list_only) {
+        char *body = malloc(1400);
+        if (body) {
+            int n = snprintf(body, 1400, "共 %d 条配置，回复 切卡:序号 或 切卡:ICCID 切换：\n", count);
+            if (n > 0 && n < 1400) {
+                format_profile_list(body + n, 1400 - (size_t)n, list, count);
+            }
+            notify_system("eSIM 配置列表", body);
+            free(body);
+        }
+        free(list);
+        modem_busy_end();
+        return;
+    }
+
+    bool digits = true;
+    for (const char *p = target; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            digits = false;
+            break;
+        }
+    }
+    int target_idx = -1;
+    char why[192] = {0};
+    if (digits && strlen(target) <= 2) {
+        int idx = atoi(target);
+        if (idx >= 1 && idx <= count) {
+            target_idx = idx - 1;
+        } else {
+            snprintf(why, sizeof(why), "序号 %s 超出范围（共 %d 条）", target, count);
+        }
+    } else if (digits) {
+        for (int i = 0; i < count; i++) {
+            if (strcmp(list[i].iccid, target) == 0) {
+                target_idx = i;
+                break;
+            }
+        }
+        if (target_idx < 0 && strlen(target) >= 4) {
+            int matches = 0;
+            for (int i = 0; i < count; i++) {
+                if (iccid_ends_with(list[i].iccid, target)) {
+                    matches++;
+                    target_idx = i;
+                }
+            }
+            if (matches > 1) {
+                target_idx = -1;
+                snprintf(why, sizeof(why), "ICCID 后 %zu 位「%s」匹配到 %d 条，请用完整 ICCID",
+                         strlen(target), target, matches);
+            }
+        }
+        if (target_idx < 0 && !why[0]) {
+            if (strlen(target) < 4) {
+                snprintf(why, sizeof(why), "参数「%s」不支持：请用序号、完整 ICCID 或 ICCID 后 4 位",
+                         target);
+            } else {
+                snprintf(why, sizeof(why), "未找到 ICCID 为「%s」的配置", target);
+            }
+        }
+    } else {
+        snprintf(why, sizeof(why),
+                 "参数「%s」不支持：按序号或 ICCID 切卡（发 SWITCH 查带序号的 ICCID 与运营商列表）",
+                 target);
+    }
+    if (target_idx < 0) {
+        char *body = malloc(1400);
+        if (body) {
+            int n = snprintf(body, 1400, "%s\n当前列表：\n", why);
+            if (n > 0 && n < 1400) {
+                format_profile_list(body + n, 1400 - (size_t)n, list, count);
+            }
+            log_line("SWITCH 命令：%s", why);
+            notify_system("切卡命令失败", body);
+            free(body);
+        }
+        free(list);
+        modem_busy_end();
+        return;
+    }
+    char name[ESIM_NAME_MAX];
+    char iccid[ESIM_ICCID_MAX];
+    snprintf(name, sizeof(name), "%s", list[target_idx].name);
+    snprintf(iccid, sizeof(iccid), "%s", list[target_idx].iccid);
+    if (list[target_idx].state == 1) {
+        char body[320];
+        snprintf(body, sizeof(body), "配置「%s」（%s）已是当前启用配置，未切换", name, iccid);
+        log_line("SWITCH 命令：%s", body);
+        notify_system("切卡命令未执行", body);
+        free(list);
+        modem_busy_end();
+        return;
+    }
+    free(list);
+
+    int ecc = -1;
+    esim_err_t e = esim_enable_profile(iccid, true, &ecc);
+    if (e == ESIM_ERR_CARD && ecc == 5) {
+        log_line("eSIM 切换返回 CAT busy，改为不带刷新重试");
+        e = esim_enable_profile(iccid, false, &ecc);
+    }
+    if (e != ESIM_OK) {
+        char body[320];
+        snprintf(body, sizeof(body), "启用配置「%s」失败：%s", name, esim_last_error());
+        log_line("SWITCH 命令：%s", body);
+        notify_system("切卡命令失败", body);
+        modem_busy_end();
+        return;
+    }
+    log_line("SWITCH 命令：已启用「%s」（%s），软重启模组等驻网", name, iccid);
+    modem_soft_reset(90000);
+    bool reg = admin_wait_registered(ADMIN_SWITCH_REG_WAIT_S);
+    char body[384];
+    snprintf(body, sizeof(body), "已切换到「%s」（%s），%s。设备将停留在这张卡上。",
+             name, iccid, reg ? "已驻网" : "但超时未驻网（漫游附着慢，可稍后在日志中确认）");
+    log_line("SWITCH 命令：%s", body);
+    notify_system(reg ? "eSIM 已切换" : "eSIM 已切换（未驻网）", body);
+    modem_busy_end();
+}
 
 static void handle_admin_command(const char *sender, const char *text)
 {
@@ -92,6 +311,24 @@ static void handle_admin_command(const char *sender, const char *text)
         return;
     }
 
+    if (util_equals_ci(cmd, "SWITCH") || strcmp(cmd, "切卡") == 0) {
+        handle_switch_command("");
+        return;
+    }
+    const char *sw = switch_arg(cmd);
+    if (sw) {
+        handle_switch_command(sw);
+        return;
+    }
+    if (util_starts_with(cmd, "切卡:")) {
+        handle_switch_command(cmd + strlen("切卡:"));
+        return;
+    }
+    if (util_starts_with(cmd, "切卡：")) {
+        handle_switch_command(cmd + strlen("切卡："));
+        return;
+    }
+
     if (util_equals_ci(cmd, "RESET")) {
         log_line("执行 RESET 命令，重启模组与整机");
         notify_email("重启命令已执行", "收到 RESET 命令，设备即将重启...");
@@ -133,7 +370,9 @@ static void forwarder_task(void *arg)
             snprintf(trimmed, sizeof(trimmed), "%s", ev->text);
             util_trim(trimmed);
             if (util_starts_with(trimmed, "SMS:") || util_equals_ci(trimmed, "RESET") ||
-                util_equals_ci(trimmed, "RESETPASS")) {
+                util_equals_ci(trimmed, "RESETPASS") || switch_arg(trimmed) != NULL ||
+                util_equals_ci(trimmed, "SWITCH") || strcmp(trimmed, "切卡") == 0 ||
+                util_starts_with(trimmed, "切卡:") || util_starts_with(trimmed, "切卡：")) {
                 handle_admin_command(ev->sender, ev->text);
                 continue;
             }
@@ -167,6 +406,51 @@ void forwarder_init(void)
     xTaskCreate(forwarder_task, "forwarder", 6144, NULL, 3, NULL);
     sms_assembler_init(on_sms_complete);
     log_line("短信转发策略已就绪");
+}
+
+/**
+ * 开机 eSIM 报告：模组初始化是异步的，这里轮询等到能读出配置为止（最长约 3 分钟），
+ * 推送一份「序号. ICCID — 运营商 [当前]」列表，让机主不用发 SWITCH 也知道编号对照。
+ * 读不到（无 eUICC/模组异常）只记日志，不发空通知。
+ */
+static void boot_esim_notice_task(void *arg)
+{
+    (void)arg;
+    esim_profile_t *list = calloc(ESIM_MAX_PROFILES, sizeof(esim_profile_t));
+    if (!list) {
+        vTaskDelete(NULL);
+        return;
+    }
+    int count = -1;
+    char eid[40] = {0};
+    for (int i = 0; i < 36 && count < 0; i++) {
+        esim_read_all(eid, sizeof(eid), list, ESIM_MAX_PROFILES, &count);
+        if (count < 0) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+    }
+    if (count > 0) {
+        char *body = malloc(1400);
+        if (body) {
+            int n = snprintf(body, 1400, "设备启动，当前 eSIM 共 %d 条配置：\n", count);
+            for (int i = 0; i < count && n > 0 && n < 1400; i++) {
+                const char *op = list[i].provider[0] ? list[i].provider : list[i].name;
+                n += snprintf(body + n, 1400 - (size_t)n, "%d. %s — %s%s\n", i + 1,
+                              list[i].iccid, op, list[i].state == 1 ? " [当前]" : "");
+            }
+            notify_system("eSIM 配置（ICCID 与运营商）", body);
+            free(body);
+        }
+    } else {
+        log_line("开机 eSIM 报告：未能读取配置列表，跳过通知");
+    }
+    free(list);
+    vTaskDelete(NULL);
+}
+
+void forwarder_boot_esim_notice(void)
+{
+    xTaskCreate(boot_esim_notice_task, "boot_esim", 6144, NULL, 3, NULL);
 }
 
 void forwarder_notify_device_ex(const char *title, const char *detail, const char *device_url,

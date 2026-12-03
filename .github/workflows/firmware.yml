@@ -6,6 +6,9 @@ on:
     paths:
       - 'idf/**'
       - '.github/workflows/firmware.yml'
+  pull_request:
+    paths:
+      - 'idf/**'
   workflow_dispatch:
 
 permissions:

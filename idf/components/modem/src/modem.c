@@ -176,6 +176,7 @@ static void handle_urc(const char *line)
 static bool wait_at_ready(void)
 {
     for (int i = 0; i < 30; i++) {
+        modem_busy_kick(); /* 切卡窗口内跑到这里时顺手续心跳（窗口外无副作用） */
         if (at_command_ok("AT", 1000)) {
             return true;
         }
@@ -250,6 +251,7 @@ static bool reg_registered(const char *resp)
 static bool wait_registered(void)
 {
     for (int i = 0; i < 30; i++) {
+        modem_busy_kick(); /* 同 wait_at_ready：窗口内续心跳 */
         char resp[512] = {0};
         if (at_command("AT+CEREG?", resp, sizeof(resp), 2000) != AT_RESULT_TIMEOUT) {
             if (reg_registered(resp)) {
@@ -506,11 +508,22 @@ static void do_init(bool power_cycle)
 
     /* ML307Y 的 AT+CGACT 有缺陷，跳过 */
     if (strcmp(s_model, "ML307Y") != 0) {
+        /* 必须有上限：某张卡让模组一直拒这条命令时，无限重试会把 worker 永久
+         * 卡死在这里，后面所有模组作业（短信/Ping/HTTP/复位）一起排队死。
+         * 试满 10 次（约 50 秒）就放弃禁用、继续初始化，数据连接可能仍开着，
+         * 日志写明，用户可凭面板流量自行留意。 */
+        int cgact_tries = 0;
         while (!at_command_ok("AT+CGACT=0,1", 5000)) {
+            if (++cgact_tries >= 10) {
+                log_line("禁用数据连接连续 10 次失败，放弃重试继续初始化（数据连接可能仍开启）");
+                break;
+            }
             log_line("禁用数据连接失败，重试...");
             led_blink(500);
         }
-        log_line("已禁用数据连接（AT+CGACT=0,1），避免消耗流量");
+        if (cgact_tries < 10) {
+            log_line("已禁用数据连接（AT+CGACT=0,1），避免消耗流量");
+        }
     } else {
         log_line("ML307Y 跳过 AT+CGACT=0,1");
     }
@@ -829,23 +842,51 @@ void modem_set_ready(bool ready)
     s_ready = ready;
 }
 
-static volatile int s_busy_count;
+static int s_busy_count;
+static volatile int64_t s_busy_kick_us;
+
+void modem_busy_kick(void)
+{
+    s_busy_kick_us = esp_timer_get_time();
+}
 
 void modem_busy_begin(void)
 {
-    s_busy_count++;
+    __atomic_add_fetch(&s_busy_count, 1, __ATOMIC_SEQ_CST);
+    modem_busy_kick();
+}
+
+bool modem_busy_try_begin(void)
+{
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&s_busy_count, &expected, 1, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
+    modem_busy_kick();
+    return true;
 }
 
 void modem_busy_end(void)
 {
-    if (s_busy_count > 0) {
-        s_busy_count--;
+    int prev = __atomic_fetch_sub(&s_busy_count, 1, __ATOMIC_SEQ_CST);
+    if (prev <= 0) {
+        __atomic_store_n(&s_busy_count, 0, __ATOMIC_SEQ_CST);
+        log_line("modem_busy_end 在计数为 0 时被调用，begin/end 可能不配对");
     }
 }
 
 bool modem_busy(void)
 {
-    return s_busy_count > 0;
+    return __atomic_load_n(&s_busy_count, __ATOMIC_SEQ_CST) > 0;
+}
+
+bool modem_busy_stalled(void)
+{
+    if (!modem_busy()) {
+        return false;
+    }
+    return esp_timer_get_time() - s_busy_kick_us > 120LL * 1000 * 1000;
 }
 
 const char *modem_model(void)

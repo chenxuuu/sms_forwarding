@@ -22,6 +22,7 @@ static void esim_reset_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(2000));
     log_line("eSIM 已切换，软重启模组以重新注册网络");
     modem_soft_reset(90000);
+    modem_busy_end(); /* 与 enable 处的 modem_busy_begin 成对 */
     vTaskDelete(NULL);
 }
 
@@ -47,6 +48,8 @@ static void esim_async(web_async_ctx_t *ctx, sbuf_t *out, const char **content_t
     }
     if (strcmp(ctx->arg3, "enable") == 0) {
         int ecc = -1;
+        /* 切卡 + 随后的软重启驻网期间请网络守护暂停自愈（与 sched 切卡同理） */
+        modem_busy_begin();
         /* 先按「带刷新」切；有的模组会回 CAT busy（5），再按不带刷新重试 */
         esim_err_t e = esim_enable_profile(ctx->arg1, true, &ecc);
         if (e == ESIM_ERR_CARD && ecc == 5) {
@@ -54,12 +57,14 @@ static void esim_async(web_async_ctx_t *ctx, sbuf_t *out, const char **content_t
             e = esim_enable_profile(ctx->arg1, false, &ecc);
         }
         if (e != ESIM_OK) {
+            modem_busy_end();
             esim_json_fail(out);
             log_line("eSIM 切换失败：%s", esim_last_error());
             return;
         }
         sbuf_append(out, "{\"success\":true,\"message\":\"已切换，模组正在重新注册网络（约 20 秒）\"}");
         if (xTaskCreate(esim_reset_task, "esim_reset", 3072, NULL, 4, NULL) != pdPASS) {
+            modem_busy_end();
             log_line("eSIM 切换成功，但创建重启任务失败，请手动重启模组");
         }
         return;

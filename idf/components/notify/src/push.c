@@ -137,9 +137,10 @@ bool push_build_serverchan_url(const char *sendkey, sbuf_t *url_out, const char 
         return false;
     }
     for (const char *q = start; q < end; q++) {
-        if (*q == '\r' || *q == '\n') {
+        unsigned char uc = (unsigned char)*q;
+        if (uc <= 0x20 || uc == 0x7f || isspace(uc)) {
             if (err_out) {
-                *err_out = "Server酱 SendKey 包含非法换行符";
+                *err_out = "Server酱 SendKey 包含非法空白或控制字符";
             }
             return false;
         }
@@ -180,15 +181,24 @@ bool push_build_serverchan_url(const char *sendkey, sbuf_t *url_out, const char 
         return true;
     }
 
+    if (len >= 4 && tolower((unsigned char)start[0]) == 's' &&
+        tolower((unsigned char)start[1]) == 'c' && tolower((unsigned char)start[2]) == 'x' &&
+        start[3] == '-') {
+        if (err_out) {
+            *err_out = "Server酱 Max SendKey 前缀区分大小写，请使用小写 scx-";
+        }
+        return false;
+    }
+
     if (len >= 4 && memcmp(start, "sctp", 4) == 0) {
-        /* 严格匹配 ^sctp([0-9]+)t（不回退到旧域名） */
+        /* 严格匹配 ^sctp([0-9]{1,20})t（不回退到旧域名） */
         const char *p = start + 4;
         const char *uid_start = p;
         while (p < end && *p >= '0' && *p <= '9') {
             p++;
         }
         size_t uid_len = (size_t)(p - uid_start);
-        if (uid_len == 0 || p >= end || *p != 't') {
+        if (uid_len == 0 || uid_len > 20 || p >= end || *p != 't') {
             if (err_out) {
                 *err_out = "Server酱3 SendKey 格式无效（应为 sctp<uid>t...）";
             }
@@ -207,6 +217,15 @@ bool push_build_serverchan_url(const char *sendkey, sbuf_t *url_out, const char 
             return false;
         }
         return true;
+    }
+
+    if (len >= 4 && tolower((unsigned char)start[0]) == 's' &&
+        tolower((unsigned char)start[1]) == 'c' && tolower((unsigned char)start[2]) == 't' &&
+        tolower((unsigned char)start[3]) == 'p') {
+        if (err_out) {
+            *err_out = "Server酱3 SendKey 前缀区分大小写，请使用小写 sctp";
+        }
+        return false;
     }
 
     sbuf_append(url_out, "https://sctapi.ftqq.com/");

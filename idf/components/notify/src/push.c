@@ -1,5 +1,6 @@
 #include "notify/push.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,30 @@ static bool json_bool_true(const char *resp, const char *key)
     return false;
 }
 
+/* 判断 JSON 里某个整数字段是否为 0（容忍 ": 0" 这种带空格的写法） */
+static bool json_int_zero(const char *resp, const char *key)
+{
+    size_t klen = strlen(key);
+    const char *p = resp;
+    while ((p = strstr(p, key)) != NULL) {
+        const char *q = p + klen;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+            q++;
+        }
+        if (*q == ':') {
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                q++;
+            }
+            if (*q == '0' && !(q[1] >= '0' && q[1] <= '9')) {
+                return true;
+            }
+        }
+        p += klen;
+    }
+    return false;
+}
+
 /* 部分平台 HTTP 200 但业务失败，需要检查响应体 */
 static bool body_is_success(const push_channel_t *ch, const char *resp)
 {
@@ -66,7 +91,7 @@ static bool body_is_success(const push_channel_t *ch, const char *resp)
         return strstr(resp, "\"errcode\":0") != NULL;
     case PUSH_TYPE_FEISHU:
     case PUSH_TYPE_SERVERCHAN:
-        return strstr(resp, "\"code\":0") != NULL;
+        return json_int_zero(resp, "\"code\"");
     case PUSH_TYPE_PUSHPLUS:
         return strstr(resp, "\"code\":200") != NULL;
     case PUSH_TYPE_TELEGRAM:
@@ -74,6 +99,127 @@ static bool body_is_success(const push_channel_t *ch, const char *resp)
     default:
         return true;
     }
+}
+
+bool push_build_serverchan_url(const char *sendkey, sbuf_t *url_out, const char **err_out)
+{
+    if (err_out) {
+        *err_out = NULL;
+    }
+    if (!url_out) {
+        if (err_out) {
+            *err_out = "Server酱 URL 缓冲区无效";
+        }
+        return false;
+    }
+    sbuf_reset(url_out);
+
+    if (!sendkey) {
+        if (err_out) {
+            *err_out = "Server酱 SendKey 不能为空";
+        }
+        return false;
+    }
+
+    const char *start = sendkey;
+    while (*start && isspace((unsigned char)*start)) {
+        start++;
+    }
+    const char *end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1])) {
+        end--;
+    }
+    size_t len = (size_t)(end - start);
+    if (len == 0) {
+        if (err_out) {
+            *err_out = "Server酱 SendKey 不能为空";
+        }
+        return false;
+    }
+    for (const char *q = start; q < end; q++) {
+        if (*q == '\r' || *q == '\n') {
+            if (err_out) {
+                *err_out = "Server酱 SendKey 包含非法换行符";
+            }
+            return false;
+        }
+    }
+
+    if (len >= 4 && memcmp(start, "scx-", 4) == 0) {
+        /* 严格匹配 ^scx-([1-9][0-9]{0,19})-(.+)$（区分大小写，不回退到旧域名） */
+        const char *p = start + 4;
+        if (p >= end || *p < '1' || *p > '9') {
+            if (err_out) {
+                *err_out = "Server酱 Max SendKey 格式无效（应为 scx-<uid>-<key>）";
+            }
+            return false;
+        }
+        const char *uid_start = p;
+        while (p < end && *p >= '0' && *p <= '9') {
+            p++;
+        }
+        size_t uid_len = (size_t)(p - uid_start);
+        if (uid_len == 0 || uid_len > 20 || p >= end || *p != '-' || (p + 1) >= end) {
+            if (err_out) {
+                *err_out = "Server酱 Max SendKey 格式无效（应为 scx-<uid>-<key>）";
+            }
+            return false;
+        }
+        sbuf_append(url_out, "https://");
+        sbuf_append_len(url_out, uid_start, uid_len);
+        sbuf_append(url_out, ".max.ft07.com/");
+        sbuf_append_len(url_out, start, len);
+        sbuf_append(url_out, ".send");
+        if (url_out->oom) {
+            sbuf_reset(url_out);
+            if (err_out) {
+                *err_out = "构造 Server酱 URL 内存不足";
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (len >= 4 && memcmp(start, "sctp", 4) == 0) {
+        /* 严格匹配 ^sctp([0-9]+)t（不回退到旧域名） */
+        const char *p = start + 4;
+        const char *uid_start = p;
+        while (p < end && *p >= '0' && *p <= '9') {
+            p++;
+        }
+        size_t uid_len = (size_t)(p - uid_start);
+        if (uid_len == 0 || p >= end || *p != 't') {
+            if (err_out) {
+                *err_out = "Server酱3 SendKey 格式无效（应为 sctp<uid>t...）";
+            }
+            return false;
+        }
+        sbuf_append(url_out, "https://");
+        sbuf_append_len(url_out, uid_start, uid_len);
+        sbuf_append(url_out, ".push.ft07.com/send/");
+        sbuf_append_len(url_out, start, len);
+        sbuf_append(url_out, ".send");
+        if (url_out->oom) {
+            sbuf_reset(url_out);
+            if (err_out) {
+                *err_out = "构造 Server酱 URL 内存不足";
+            }
+            return false;
+        }
+        return true;
+    }
+
+    sbuf_append(url_out, "https://sctapi.ftqq.com/");
+    sbuf_append_len(url_out, start, len);
+    sbuf_append(url_out, ".send");
+    if (url_out->oom) {
+        sbuf_reset(url_out);
+        if (err_out) {
+            *err_out = "构造 Server酱 URL 内存不足";
+        }
+        return false;
+    }
+    return true;
 }
 
 typedef struct {
@@ -210,10 +356,11 @@ static void build_texts(const char *title, const char *message, const char *time
     sbuf_free(&s_time);
 }
 
-static void build_request(const push_channel_t *ch, const char *title, const char *message,
+static bool build_request(const push_channel_t *ch, const char *title, const char *message,
                           const char *timestamp, bool is_notice, push_request_t *req)
 {
     request_init(req);
+    bool ok = true;
 
     sbuf_t s_title, s_msg, s_time, s_phone, content, plain;
     sbuf_init(&s_title);
@@ -304,10 +451,24 @@ static void build_request(const push_channel_t *ch, const char *title, const cha
     }
 
     case PUSH_TYPE_SERVERCHAN: {
-        if (ch->url[0]) {
-            sbuf_printf(&req->url, "%s", ch->url);
+        const char *u = ch->url;
+        while (*u && isspace((unsigned char)*u)) {
+            u++;
+        }
+        if (*u != '\0') {
+            size_t ulen = strlen(u);
+            while (ulen > 0 && isspace((unsigned char)u[ulen - 1])) {
+                ulen--;
+            }
+            sbuf_append_len(&req->url, u, ulen);
         } else {
-            sbuf_printf(&req->url, "https://sctapi.ftqq.com/%s.send", ch->key1);
+            const char *err = NULL;
+            if (!push_build_serverchan_url(ch->key1, &req->url, &err)) {
+                log_line("[%s] %s", ch->name[0] ? ch->name : "通道",
+                         err ? err : "Server酱 SendKey 格式无效");
+                ok = false;
+                break;
+            }
         }
         req->content_type = "application/x-www-form-urlencoded";
         sbuf_append(&req->body, "title=");
@@ -393,6 +554,7 @@ static void build_request(const push_channel_t *ch, const char *title, const cha
     sbuf_free(&s_phone);
     sbuf_free(&content);
     sbuf_free(&plain);
+    return ok;
 }
 
 bool push_send_channel(const push_channel_t *channel, const char *title, const char *message,
@@ -404,7 +566,10 @@ bool push_send_channel(const push_channel_t *channel, const char *title, const c
     const char *name = channel->name[0] ? channel->name : "通道";
 
     push_request_t req;
-    build_request(channel, title, message, timestamp, is_notice, &req);
+    if (!build_request(channel, title, message, timestamp, is_notice, &req)) {
+        request_free(&req);
+        return false;
+    }
     if (req.url.len == 0) {
         log_line("[%s] 推送 URL 为空，跳过", name);
         request_free(&req);

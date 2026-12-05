@@ -135,14 +135,101 @@ String jsonEscape(const String& str) {
   return result;
 }
 
+// 判断 JSON 中 "code" 字段是否为 0（容忍 ": 0" 空格写法）
+static bool isJsonCodeZero(const String& resp) {
+  int pos = 0;
+  while ((pos = resp.indexOf("\"code\"", (unsigned int)pos)) >= 0) {
+    unsigned int q = (unsigned int)pos + 6;
+    while (q < resp.length() && (resp.charAt(q) == ' ' || resp.charAt(q) == '\t' ||
+                                 resp.charAt(q) == '\r' || resp.charAt(q) == '\n')) {
+      q++;
+    }
+    if (q < resp.length() && resp.charAt(q) == ':') {
+      q++;
+      while (q < resp.length() && (resp.charAt(q) == ' ' || resp.charAt(q) == '\t' ||
+                                   resp.charAt(q) == '\r' || resp.charAt(q) == '\n')) {
+        q++;
+      }
+      if (q < resp.length() && resp.charAt(q) == '0') {
+        if (q + 1 >= resp.length() || resp.charAt(q + 1) < '0' || resp.charAt(q + 1) > '9') {
+          return true;
+        }
+      }
+    }
+    pos += 6;
+  }
+  return false;
+}
+
+// 根据 Server酱 SendKey 构造推送 URL（支持 Max scx- / SC3 sctp / Turbo SCT）
+// 严格校验 scx- / sctp 格式：格式错误时返回 false，不回退旧域名，错误信息不回显密钥
+bool buildServerChanUrl(const String& sendkey, String& outUrl, String& errMsg) {
+  outUrl = "";
+  errMsg = "";
+
+  String key = sendkey;
+  key.trim();
+  if (key.length() == 0) {
+    errMsg = "Server酱 SendKey 不能为空";
+    return false;
+  }
+  if (key.indexOf('\r') >= 0 || key.indexOf('\n') >= 0) {
+    errMsg = "Server酱 SendKey 包含非法换行符";
+    return false;
+  }
+
+  if (key.startsWith("scx-")) {
+    // 严格匹配 ^scx-([1-9][0-9]{0,19})-(.+)$（区分大小写）
+    unsigned int len = key.length();
+    unsigned int p = 4;
+    if (p >= len || key.charAt(p) < '1' || key.charAt(p) > '9') {
+      errMsg = "Server酱 Max SendKey 格式无效（应为 scx-<uid>-<key>）";
+      return false;
+    }
+    unsigned int uidStart = p;
+    while (p < len && key.charAt(p) >= '0' && key.charAt(p) <= '9') {
+      p++;
+    }
+    unsigned int uidLen = p - uidStart;
+    if (uidLen == 0 || uidLen > 20 || p >= len || key.charAt(p) != '-' || (p + 1) >= len) {
+      errMsg = "Server酱 Max SendKey 格式无效（应为 scx-<uid>-<key>）";
+      return false;
+    }
+    String uid = key.substring(uidStart, p);
+    outUrl = "https://" + uid + ".max.ft07.com/" + key + ".send";
+    return true;
+  }
+
+  if (key.startsWith("sctp")) {
+    // 严格匹配 ^sctp([0-9]+)t
+    unsigned int len = key.length();
+    unsigned int p = 4;
+    unsigned int uidStart = p;
+    while (p < len && key.charAt(p) >= '0' && key.charAt(p) <= '9') {
+      p++;
+    }
+    unsigned int uidLen = p - uidStart;
+    if (uidLen == 0 || p >= len || key.charAt(p) != 't') {
+      errMsg = "Server酱3 SendKey 格式无效（应为 sctp<uid>t...）";
+      return false;
+    }
+    String uid = key.substring(uidStart, p);
+    outUrl = "https://" + uid + ".push.ft07.com/send/" + key + ".send";
+    return true;
+  }
+
+  outUrl = "https://sctapi.ftqq.com/" + key + ".send";
+  return true;
+}
+
 // 判断业务响应体是否表示成功
 // 部分平台无论成败 HTTP 都返回 200，错误信息在响应体中，需要额外校验
 static bool isBodySuccess(const PushChannel& channel, const String& resp) {
   switch (channel.type) {
     case PUSH_TYPE_DINGTALK:   return resp.indexOf("\"errcode\":0") >= 0;
-    case PUSH_TYPE_FEISHU:     return resp.indexOf("\"code\":0") >= 0;
+    case PUSH_TYPE_FEISHU:     return isJsonCodeZero(resp);
     case PUSH_TYPE_PUSHPLUS:   return resp.indexOf("\"code\":200") >= 0;
-    case PUSH_TYPE_SERVERCHAN: return resp.indexOf("\"code\":0") >= 0;
+    case PUSH_TYPE_SERVERCHAN: return isJsonCodeZero(resp);
     case PUSH_TYPE_TELEGRAM:   return resp.indexOf("\"ok\":true") >= 0;
     default:                   return true; // 其余平台以 HTTP 状态码为准
   }
@@ -309,8 +396,18 @@ void sendToChannel(const PushChannel& channel, const char* sender, const char* m
     }
 
     case PUSH_TYPE_SERVERCHAN: {
-      // Server酱
-      reqUrl = channel.url.length() > 0 ? channel.url : ("https://sctapi.ftqq.com/" + channel.key1 + ".send");
+      // Server酱（按 SendKey 前缀自动路由 Max scx- / SC3 sctp / Turbo SCT）
+      String customUrl = channel.url;
+      customUrl.trim();
+      if (customUrl.length() > 0) {
+        reqUrl = customUrl;
+      } else {
+        String errMsg;
+        if (!buildServerChanUrl(channel.key1, reqUrl, errMsg)) {
+          logCaptureLn("[" + channelName + "] " + errMsg);
+          return;
+        }
+      }
       reqContentType = "application/x-www-form-urlencoded";
       reqBody = "title=" + urlEncode("短信来自: " + String(sender));
       reqBody += "&desp=" + urlEncode("**发送者:** " + String(sender) + "\n\n**时间:** " + String(timestamp) + "\n\n**内容:**\n\n" + String(message));

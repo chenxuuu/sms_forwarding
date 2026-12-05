@@ -264,7 +264,7 @@ sendSMSToServer(sender, message, timestamp)
                  ├─ PUSHPLUS   → POST {token, title, content, channel}
                  │               └─ 默认URL: http://www.pushplus.plus/send
                  ├─ SERVERCHAN → POST title=&desp= (form-urlencoded)
-                 │               └─ 默认URL: https://sctapi.ftqq.com/{key1}.send
+                 │               └─ 默认URL: 按 SendKey 前缀自动路由 Max(scx-)/SC3(sctp)/Turbo(SCT)
                  ├─ CUSTOM     → POST (使用 customBody 模板替换)
                  ├─ FEISHU     → POST {timestamp?, sign?, msg_type, content}
                  │               └─ 有secret → HMAC-SHA256签名

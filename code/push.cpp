@@ -173,9 +173,12 @@ bool buildServerChanUrl(const String& sendkey, String& outUrl, String& errMsg) {
     errMsg = "Server酱 SendKey 不能为空";
     return false;
   }
-  if (key.indexOf('\r') >= 0 || key.indexOf('\n') >= 0) {
-    errMsg = "Server酱 SendKey 包含非法换行符";
-    return false;
+  for (unsigned int i = 0; i < key.length(); i++) {
+    unsigned char uc = (unsigned char)key.charAt(i);
+    if (uc <= 0x20 || uc == 0x7f || isspace(uc)) {
+      errMsg = "Server酱 SendKey 包含非法空白或控制字符";
+      return false;
+    }
   }
 
   if (key.startsWith("scx-")) {
@@ -200,8 +203,15 @@ bool buildServerChanUrl(const String& sendkey, String& outUrl, String& errMsg) {
     return true;
   }
 
+  if (key.length() >= 4 && tolower((unsigned char)key.charAt(0)) == 's' &&
+      tolower((unsigned char)key.charAt(1)) == 'c' &&
+      tolower((unsigned char)key.charAt(2)) == 'x' && key.charAt(3) == '-') {
+    errMsg = "Server酱 Max SendKey 前缀区分大小写，请使用小写 scx-";
+    return false;
+  }
+
   if (key.startsWith("sctp")) {
-    // 严格匹配 ^sctp([0-9]+)t
+    // 严格匹配 ^sctp([0-9]{1,20})t
     unsigned int len = key.length();
     unsigned int p = 4;
     unsigned int uidStart = p;
@@ -209,13 +219,21 @@ bool buildServerChanUrl(const String& sendkey, String& outUrl, String& errMsg) {
       p++;
     }
     unsigned int uidLen = p - uidStart;
-    if (uidLen == 0 || p >= len || key.charAt(p) != 't') {
+    if (uidLen == 0 || uidLen > 20 || p >= len || key.charAt(p) != 't') {
       errMsg = "Server酱3 SendKey 格式无效（应为 sctp<uid>t...）";
       return false;
     }
     String uid = key.substring(uidStart, p);
     outUrl = "https://" + uid + ".push.ft07.com/send/" + key + ".send";
     return true;
+  }
+
+  if (key.length() >= 4 && tolower((unsigned char)key.charAt(0)) == 's' &&
+      tolower((unsigned char)key.charAt(1)) == 'c' &&
+      tolower((unsigned char)key.charAt(2)) == 't' &&
+      tolower((unsigned char)key.charAt(3)) == 'p') {
+    errMsg = "Server酱3 SendKey 前缀区分大小写，请使用小写 sctp";
+    return false;
   }
 
   outUrl = "https://sctapi.ftqq.com/" + key + ".send";

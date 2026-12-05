@@ -204,7 +204,7 @@ EN 引脚（GPIO5，低电平断电）与板载 LED（GPIO8，低电平点亮）
 | GET | 3 | url |
 | 钉钉机器人 | 4 | url + key1(secret，HMAC 签名) |
 | PushPlus | 5 | key1(token) + key2(channel) |
-| Server酱 | 6 | key1(sendkey) |
+| Server酱 | 6 | key1(sendkey，按前缀自动路由 Max `scx-` / SC3 `sctp` / Turbo `SCT`) |
 | 自定义模板 | 7 | url + 模板（`{sender}{message}{timestamp}{self_phone}`） |
 | 飞书机器人 | 8 | url + key1(secret) |
 | Gotify | 9 | url + key1(token) |

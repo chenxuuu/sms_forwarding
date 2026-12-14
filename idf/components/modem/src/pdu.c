@@ -558,11 +558,11 @@ bool pdu_decode_deliver(const char *hex, sms_deliver_t *out)
         while (i + 1 < udh_len) {
             int iei = ud[i];
             int iel = ud[i + 1];
-            if (iei == 0x00 && iel == 3 && i + 4 < udh_len + 1) {
+            if (iei == 0x00 && iel == 3 && i + 4 < udh_len) {
                 out->concat_ref = ud[i + 2];
                 out->concat_total = ud[i + 3];
                 out->concat_part = ud[i + 4];
-            } else if (iei == 0x08 && iel == 4 && i + 5 < udh_len + 1) {
+            } else if (iei == 0x08 && iel == 4 && i + 5 < udh_len) {
                 out->concat_ref = (ud[i + 2] << 8) | ud[i + 3];
                 out->concat_total = ud[i + 4];
                 out->concat_part = ud[i + 5];

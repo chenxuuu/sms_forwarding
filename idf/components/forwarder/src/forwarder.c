@@ -151,6 +151,13 @@ static void on_sms_complete(const char *sender, const char *text, const char *ti
     sms_event_t ev = {0};
     snprintf(ev.sender, sizeof(ev.sender), "%s", sender);
     snprintf(ev.timestamp, sizeof(ev.timestamp), "%s", timestamp);
+    /* 曾经的静默截断：正文超过 FWD_TEXT_MAX 时 snprintf 直接砍尾、不留痕迹，
+     * 看起来就像“后面的段丢了”。至少打一行日志区分“转发层截断”与“合并没有收到段”。 */
+    size_t text_len = strlen(text);
+    if (text_len >= sizeof(ev.text)) {
+        log_line("合并正文 %u 字节，超过转发上限 %u，超长部分被截断（不是分段丢失）",
+                 (unsigned)text_len, (unsigned)sizeof(ev.text));
+    }
     snprintf(ev.text, sizeof(ev.text), "%s", text);
     if (xQueueSend(s_queue, &ev, pdMS_TO_TICKS(1000)) != pdTRUE) {
         log_line("转发队列已满，丢弃短信");

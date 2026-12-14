@@ -8,16 +8,20 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-#define PART_TEXT_MAX 512
+/* 单个分段解码后的 UTF-8 文本上限。一条 UCS2 分段最多 70 字符≈210 字节；
+ * 一条 GSM7 分段最多 160 字符，若整段都是占 2 字节 UTF-8 的字符≈320 字节；
+ * 再留点余量取 384。 */
+#define PART_TEXT_MAX 384
 
 typedef struct {
     bool used;
     int ref;
+    int total;          /* 实际参与拼接的段数（已按缓冲上限裁剪） */
+    int total_reported; /* 网络上报的原始段数，作为分组合并的判据 */
+    int received;
     char sender[PDU_SENDER_MAX];
     char timestamp[PDU_TIME_MAX];
-    int total;
-    int received;
-    int64_t first_ms;
+    int64_t last_ms;    /* 最近一次收到分段的时刻，用于超时续期 */
     bool valid[SMS_CONCAT_MAX_PARTS];
     char parts[SMS_CONCAT_MAX_PARTS][PART_TEXT_MAX];
 } concat_group_t;
@@ -35,7 +39,11 @@ static int64_t now_ms(void)
 static void group_clear(concat_group_t *g)
 {
     g->used = false;
+    g->ref = 0;
+    g->total = 0;
+    g->total_reported = 0;
     g->received = 0;
+    g->last_ms = 0;
     g->sender[0] = '\0';
     g->timestamp[0] = '\0';
     for (int i = 0; i < SMS_CONCAT_MAX_PARTS; i++) {
@@ -46,7 +54,7 @@ static void group_clear(concat_group_t *g)
 
 static void deliver(concat_group_t *g)
 {
-    /* 合并结果最大 5KB，放堆上：这个函数可能运行在栈很小的 esp_timer 任务里 */
+    /* 合并结果最大约 6KB，放堆上：这个函数可能运行在栈很小的 esp_timer 任务里 */
     char *merged = calloc(1, SMS_CONCAT_MAX_PARTS * PART_TEXT_MAX);
     if (!merged) {
         log_line("内存不足，无法合并长短信");
@@ -87,10 +95,17 @@ static void assembler_tick(void *arg)
     int64_t now = now_ms();
     for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
         concat_group_t *g = &s_groups[i];
-        if (g->used && now - g->first_ms >= SMS_CONCAT_TIMEOUT_MS) {
-            log_line("长短信超时，强制转发不完整消息（ref=%d %d/%d）", g->ref,
-                     g->received, g->total);
-            deliver(g);
+        if (g->used && now - g->last_ms >= SMS_CONCAT_TIMEOUT_MS) {
+            if (g->received == 0) {
+                /* 一段都没收进槽位：多半是分段号全部越界，或与别的消息撞了参考号。
+                 * 这种空组别再吐一条「[缺失分段1][缺失分段2]…」，纯噪音。 */
+                log_line("长短信组为空（ref=%d，应为 %d 段），丢弃不转发", g->ref,
+                         g->total_reported);
+            } else {
+                log_line("长短信超时，强制转发不完整消息（ref=%d %d/%d）", g->ref,
+                         g->received, g->total);
+                deliver(g);
+            }
             group_clear(g);
         }
     }
@@ -117,10 +132,12 @@ void sms_assembler_reset(void)
     }
 }
 
-static concat_group_t *group_for(int ref, const char *sender, int total)
+static concat_group_t *group_for(int ref, const char *sender, int total_reported)
 {
     for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
         concat_group_t *g = &s_groups[i];
+        /* 与原实现一致：只按 (参考号, 发送者) 归组。把上报段数也放进 key 会在
+         * 个别网关同一条消息跨段 total 不一致时把一段拆到另一个组，反而丢字。 */
         if (g->used && g->ref == ref && strcmp(g->sender, sender) == 0) {
             return g;
         }
@@ -133,26 +150,37 @@ static concat_group_t *group_for(int ref, const char *sender, int total)
         }
     }
     if (!slot) {
-        log_line("长短信缓存已满，覆盖最老的槽位");
         slot = &s_groups[0];
         for (int i = 1; i < SMS_CONCAT_MAX_GROUPS; i++) {
-            if (s_groups[i].first_ms < slot->first_ms) {
+            if (s_groups[i].last_ms < slot->last_ms) {
                 slot = &s_groups[i];
             }
         }
+        log_line("长短信缓存已满，覆盖最老槽位（丢掉 ref=%d，已收 %d/%d）", slot->ref,
+                 slot->received, slot->total_reported);
     }
     group_clear(slot);
     slot->used = true;
     slot->ref = ref;
     snprintf(slot->sender, sizeof(slot->sender), "%s", sender);
-    slot->total = total > SMS_CONCAT_MAX_PARTS ? SMS_CONCAT_MAX_PARTS : total;
-    slot->first_ms = now_ms();
+    slot->total_reported = total_reported;
+    slot->total = total_reported > SMS_CONCAT_MAX_PARTS ? SMS_CONCAT_MAX_PARTS : total_reported;
+    slot->last_ms = now_ms();
+    if (total_reported > SMS_CONCAT_MAX_PARTS) {
+        log_line("长短信上报 %d 段，超过缓冲上限 %d，第 %d 段起无法缓存", total_reported,
+                 SMS_CONCAT_MAX_PARTS, SMS_CONCAT_MAX_PARTS + 1);
+    }
     return slot;
 }
 
 void sms_assembler_feed(const sms_deliver_t *msg)
 {
     if (!msg->concat_total || msg->concat_total <= 1 || msg->concat_part <= 0) {
+        if (msg->concat_total > 1 && msg->concat_part <= 0) {
+            log_line("分段号非标准（part=%d，total=%d，ref=%d，发送方 %s）：疑似按 0 起编号，"
+                     "无法与 1 起编号的段合并，按单条处理", msg->concat_part,
+                     msg->concat_total, msg->concat_ref, msg->sender);
+        }
         if (s_cb) {
             s_cb(msg->sender, msg->text, msg->timestamp);
         }
@@ -167,18 +195,28 @@ void sms_assembler_feed(const sms_deliver_t *msg)
     if (!g->timestamp[0]) {
         snprintf(g->timestamp, sizeof(g->timestamp), "%s", msg->timestamp);
     }
+    /* 每收到一段都续期：只要相邻两段间隔不到 30 秒，慢速到达也不会被中途超时切断 */
+    g->last_ms = now_ms();
 
-    int part = msg->concat_part - 1;
-    if (part >= 0 && part < SMS_CONCAT_MAX_PARTS) {
-        if (!g->valid[part]) {
-            g->valid[part] = true;
-            snprintf(g->parts[part], PART_TEXT_MAX, "%s", msg->text);
-            g->received++;
-            log_line("收到长短信分段 %d/%d（ref=%d，已收 %d）", msg->concat_part,
-                     msg->concat_total, msg->concat_ref, g->received);
-        } else {
-            log_line("分段 %d 重复，忽略", msg->concat_part);
-        }
+    int part = msg->concat_part;
+    /* 网关把 total 少报时，以实际见到的最大段号为准，避免拼合时漏掉尾巴 */
+    if (part > g->total && part <= SMS_CONCAT_MAX_PARTS) {
+        g->total = part;
+    }
+    int idx = part - 1;
+    if (idx < 0 || idx >= SMS_CONCAT_MAX_PARTS) {
+        log_line("分段 %d/%d（ref=%d）超出缓冲上限 %d，未能缓存", part, msg->concat_total,
+                 msg->concat_ref, SMS_CONCAT_MAX_PARTS);
+    } else if (!g->valid[idx]) {
+        g->valid[idx] = true;
+        snprintf(g->parts[idx], PART_TEXT_MAX, "%s", msg->text);
+        g->received++;
+        log_line("收到长短信分段 %d/%d（ref=%d，已收 %d）", part, msg->concat_total,
+                 msg->concat_ref, g->received);
+    } else if (strcmp(g->parts[idx], msg->text) == 0) {
+        log_line("分段 %d 重复，忽略", part);
+    } else {
+        log_line("分段 %d 冲突（同序号不同内容，ref=%d），保留先到的", part, msg->concat_ref);
     }
 
     if (g->received >= g->total) {

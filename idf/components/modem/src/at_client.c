@@ -18,7 +18,11 @@
 #define AT_UART_TX_BUF 1024
 
 #define AT_URC_QUEUE_DEPTH 8
-#define AT_URC_LINE_MAX 400
+/* URC 行缓冲。+CMT 的 PDU 是完整十六进制整行，一条满段 UCS2 PDU 约 330~360
+ * 个 hex 字符。旧的 400 上限对个别长报文（长 SMSC + 长字母数字发送方）会截断，
+ * 截断后 hex 变奇数、looks_like_pdu 直接判失败 → 整段丢失。这里与 AT_LINE_MAX
+ * 对齐到 512，留足余量。 */
+#define AT_URC_LINE_MAX 512
 
 typedef struct {
     char line[AT_URC_LINE_MAX];

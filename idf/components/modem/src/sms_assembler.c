@@ -195,13 +195,19 @@ void sms_assembler_feed(const sms_deliver_t *msg)
     if (!g->timestamp[0]) {
         snprintf(g->timestamp, sizeof(g->timestamp), "%s", msg->timestamp);
     }
-    /* 每收到一段都续期：只要相邻两段间隔不到 30 秒，慢速到达也不会被中途超时切断 */
-    g->last_ms = now_ms();
 
     int part = msg->concat_part;
-    /* 网关把 total 少报时，以实际见到的最大段号为准，避免拼合时漏掉尾巴 */
-    if (part > g->total && part <= SMS_CONCAT_MAX_PARTS) {
-        g->total = part;
+    /* 网关把 total 少报时，以实际见到的最大段号为准；后续分段上报了更大的总段数也要跟上，
+     * 否则先按小的 total 判「收齐」把组清掉，后面的段只能各自超时、吐一堆缺失占位。
+     * 两者都按缓冲上限裁剪。 */
+    int total_now =
+        msg->concat_total > SMS_CONCAT_MAX_PARTS ? SMS_CONCAT_MAX_PARTS : msg->concat_total;
+    int total_new = g->total;
+    if (total_now > total_new) {
+        total_new = total_now;
+    }
+    if (part > total_new && part <= SMS_CONCAT_MAX_PARTS) {
+        total_new = part;
     }
     int idx = part - 1;
     if (idx < 0 || idx >= SMS_CONCAT_MAX_PARTS) {
@@ -211,6 +217,13 @@ void sms_assembler_feed(const sms_deliver_t *msg)
         g->valid[idx] = true;
         snprintf(g->parts[idx], PART_TEXT_MAX, "%s", msg->text);
         g->received++;
+        /* 只有真正缓存了新分段才续期：只要相邻两段间隔不到 30 秒，慢速到达也不会被
+         * 中途超时切断；重复、冲突、越界的段不能把超时一直往后推。 */
+        g->last_ms = now_ms();
+        if (total_new != g->total) {
+            log_line("长短信总段数更新 %d -> %d（ref=%d）", g->total, total_new, g->ref);
+            g->total = total_new;
+        }
         log_line("收到长短信分段 %d/%d（ref=%d，已收 %d）", part, msg->concat_total,
                  msg->concat_ref, g->received);
     } else if (strcmp(g->parts[idx], msg->text) == 0) {

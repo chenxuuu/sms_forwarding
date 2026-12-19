@@ -21,8 +21,14 @@ static void esim_reset_task(void *arg)
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(2000));
     log_line("eSIM 已切换，软重启模组以重新注册网络");
-    modem_soft_reset(90000);
-    modem_busy_end(); /* 与 enable 处的 modem_busy_begin 成对 */
+    modem_busy_kick();
+    modem_reset_result_t reset = modem_soft_reset_ex(90000);
+    if (reset == MODEM_RESET_FAILED || reset == MODEM_RESET_TIMEOUT) {
+        log_line("eSIM 已启用，但未确认模组复位完成，请查看模组日志");
+    } else if (reset == MODEM_RESET_UNREGISTERED) {
+        log_line("eSIM 已启用，模组已复位，仍在等待驻网");
+    }
+    modem_busy_end(); /* 与 enable 处的 modem_busy_try_begin 成对 */
     vTaskDelete(NULL);
 }
 
@@ -47,7 +53,6 @@ static void esim_async(web_async_ctx_t *ctx, sbuf_t *out, const char **content_t
         return;
     }
     if (strcmp(ctx->arg3, "enable") == 0) {
-        int ecc = -1;
         /* 切卡 + 随后的软重启驻网期间请网络守护暂停自愈（与 sched 切卡同理）；
          * 用 try_begin 与定时切卡互斥：已有切卡流程在跑就直接拒绝，
          * 两个流程同时切卡/复位同一模组必然互撞 */
@@ -56,23 +61,20 @@ static void esim_async(web_async_ctx_t *ctx, sbuf_t *out, const char **content_t
             log_line("eSIM 切换被拒绝：已有切卡流程在进行中");
             return;
         }
-        /* 先按「带刷新」切；有的模组会回 CAT busy（5），再按不带刷新重试 */
-        esim_err_t e = esim_enable_profile(ctx->arg1, true, &ecc);
-        if (e == ESIM_ERR_CARD && ecc == 5) {
-            log_line("eSIM 切换返回 CAT busy，改为不带刷新重试");
-            e = esim_enable_profile(ctx->arg1, false, &ecc);
-        }
+        esim_err_t e = esim_enable_with_retry(ctx->arg1);
         if (e != ESIM_OK) {
             modem_busy_end();
             esim_json_fail(out);
             log_line("eSIM 切换失败：%s", esim_last_error());
             return;
         }
-        sbuf_append(out, "{\"success\":true,\"message\":\"已切换，模组正在重新注册网络（约 20 秒）\"}");
         if (xTaskCreate(esim_reset_task, "esim_reset", 3072, NULL, 4, NULL) != pdPASS) {
             modem_busy_end();
             log_line("eSIM 切换成功，但创建重启任务失败，请手动重启模组");
+            sbuf_append(out, "{\"success\":false,\"message\":\"已启用配置，但请手动重启模组\"}");
+            return;
         }
+        sbuf_append(out, "{\"success\":true,\"message\":\"已切换，模组正在重新注册网络（约 20 秒）\"}");
         return;
     }
 

@@ -97,7 +97,16 @@ char *modem_at(const char *cmd, uint32_t timeout_ms);
 
 /** 硬重启（EN 断电）+ 重新初始化。 */
 bool modem_hard_reset(uint32_t timeout_ms);
-/** 软重启（AT+CFUN=1,1）+ 重新初始化。 */
+/* 切卡后需要区分：作业失败/超时、已完成复位但还没驻网、已驻网。 */
+typedef enum {
+    MODEM_RESET_FAILED = 0,
+    MODEM_RESET_TIMEOUT,
+    MODEM_RESET_UNREGISTERED,
+    MODEM_RESET_READY,
+} modem_reset_result_t;
+
+modem_reset_result_t modem_soft_reset_ex(uint32_t timeout_ms);
+/** 软重启（AT+CFUN=1,1）+ 重新初始化，仅已驻网时返回 true。 */
 bool modem_soft_reset(uint32_t timeout_ms);
 
 /** 重新执行初始化流程（例如注册失败后）。 */

@@ -34,10 +34,10 @@
 
 - `core`：无业务依赖，最底层；
 - `net` / `notify` / `modem`：各自独立，只依赖 `core`；
-- `forwarder`：依赖 `core` + `modem` + `notify`（唯一放业务策略的地方）；
+- `forwarder`：依赖 `core` + `modem` + `notify` + `esim`，负责短信转发和管理员命令；
 - `web`：依赖 `core` + `modem` + `notify` + `net` + `sched` + `ota` + `esim`；
 - `ota`：依赖 `core` + `net` + `notify` + `app_update`，只负责写分区与回滚确认（版本检查在浏览器侧）；
-- `esim`：依赖 `core` + `modem`（借用 AT 串口），只负责 eUICC 的 ES10b/ES10c 与 APDU 透传；
+- `esim`：依赖 `core` + `modem`，负责 eUICC 的 ES10b/ES10c、APDU 透传和切卡公共流程；
 - `main`：只做装配与启动顺序编排。
 
 ## 3. 任务模型
@@ -47,7 +47,9 @@
 | `main` | 6 KB | 1 | 启动编排，初始化完即退出 |
 | `httpd` | 8 KB | 5 | 处理 HTTP 请求（长耗时请求转异步） |
 | `web_async` | 6 KB | 4 | 按需创建，执行 ping/查询/AT/PDU 解码等阻塞操作；走 TLS 的（推送测试、邮件测试、自检、保号 HTTP）8 KB，发短信 10 KB |
-| `esim_reset` | 3 KB | 4 | 切卡成功后延迟 2 秒软重启模组 |
+| `esim_reset` | 3 KB | 4 | 网页切卡成功后延迟 2 秒软重启模组 |
+| `sms_switch` | 4 KB | 3 | 按需启动，读取配置或切卡，推送结果后释放独占窗口并退出 |
+| `boot_esim` | 4 KB | 3 | 开机等待模组初始化完成，读取并推送一次配置列表 |
 | `at_reader` | 6 KB | 5 | 空闲时读串口、分发 URC |
 | `modem` | 8 KB | 4 | AT 作业队列：初始化、发短信、ping、HTTP 保号访问、软/硬重启 |
 | `forwarder` | 6 KB | 3 | 短信策略：黑名单、管理员命令、分发通知 |
@@ -150,7 +152,7 @@ URC 状态机：`+CMT:` → 等一条 PDU。模组常常先把 `+CMT` 报上来�
    │                                                                  │
    │                                          ┌───────────────────────┤
    │                                          ▼                       ▼
-   │                                    黑名单过滤            管理员命令（SMS:/RESET/RESETPASS）
+   │                                    黑名单过滤            管理员命令（SMS:/RESET/RESETPASS/SWITCH:）
    │                                          │                       │
    │                                          ▼                       ▼
    └──────────────────────────── notify 队列（邮件 + 推送通道）

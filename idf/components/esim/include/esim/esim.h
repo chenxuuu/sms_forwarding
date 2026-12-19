@@ -38,7 +38,7 @@ typedef struct {
 
 typedef enum {
     ESIM_OK = 0,
-    ESIM_ERR_UNSUPPORTED = -1, /**< 模组不支持 CCHO/CGLA，或没插 eUICC */
+    ESIM_ERR_UNSUPPORTED = -1, /**< 模组明确不支持 CCHO/CGLA */
     ESIM_ERR_AT = -2,          /**< AT 交互失败 / 超时 */
     ESIM_ERR_SW = -3,          /**< APDU 状态字非 90 00 */
     ESIM_ERR_FORMAT = -4,      /**< DER 应答解析失败 */
@@ -51,7 +51,7 @@ typedef enum {
 /** 创建互斥锁；探测推迟到第一次真正用到时进行（开机时模组还没就绪）。 */
 esp_err_t esim_init(void);
 
-/** 最近一次能力探测的结论（未探测过返回 false）。 */
+/** 是否已成功探测到 CCHO/CGLA 能力，未探测或暂时失败均为 false。 */
 bool esim_supported(void);
 
 /** 是否有 eSIM 事务正在执行（切卡/读列表期间为 true）。 */
@@ -84,6 +84,20 @@ esim_err_t esim_read_all(char *eid, size_t eid_cap, esim_profile_t *out, int max
  * @param ecc      业务错误码（0 成功；其它见 SGP.22 ProfileInfoListError/EnableProfile 结果）
  */
 esim_err_t esim_enable_profile(const char *id, bool refresh, int *ecc);
+
+/** 以下两种调用均由调用方持有 modem_busy 独占窗口，内部不重复加锁。 */
+esim_err_t esim_enable_with_retry(const char *id); /* 仅启用，CAT busy 时无刷新重试一次 */
+
+typedef enum {
+    ESIM_SWITCH_OK = 0,
+    ESIM_SWITCH_ENABLE_FAILED,
+    ESIM_SWITCH_RESET_FAILED,
+    ESIM_SWITCH_REG_TIMEOUT,
+} esim_switch_result_t;
+
+/** 启用、复位并等驻网。失败原因写入 why，不负责切回或通知。 */
+esim_switch_result_t esim_switch_and_wait(const char *id, char *why, size_t cap);
+
 /** 删除一条**未启用**的配置（BF33）。使用中的配置会被拒绝，避免把正在用的卡删掉。 */
 esim_err_t esim_delete_profile(const char *id);
 

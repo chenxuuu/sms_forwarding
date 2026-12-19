@@ -39,6 +39,7 @@ typedef struct {
     char text[MODEM_JOB_TEXT_MAX];
     uint32_t timeout_ms;
     bool ok;
+    modem_reset_result_t reset_result;
     char *result;
     modem_ping_result_t ping;
     modem_http_result_t http;
@@ -466,7 +467,7 @@ void modem_sms_config_check(void)
  * @param power_cycle true=硬复位（EN 断电）；false=仅软复位后的重新配置，
  *                    用于 AT+CFUN=1,1 之后的重新初始化。
  */
-static void do_init(bool power_cycle)
+static modem_reset_result_t do_init(bool power_cycle)
 {
     s_ready = false;
     s_init_done = false;
@@ -482,7 +483,7 @@ static void do_init(bool power_cycle)
         if (++cycles >= 3) {
             log_line("模组连续 3 次无响应，放弃本次初始化（可稍后点“硬重启模组”）");
             s_init_done = true;
-            return;
+            return MODEM_RESET_FAILED;
         }
         log_line("模组仍无响应，尝试重新上电");
         modem_power_cycle();
@@ -528,6 +529,7 @@ static void do_init(bool power_cycle)
         log_line("ML307Y 跳过 AT+CGACT=0,1");
     }
 
+    modem_busy_kick();
     apply_sms_config();
 
     /* 本机号码：用户未配置时尝试自动读取，失败就保持为空 */
@@ -542,9 +544,11 @@ static void do_init(bool power_cycle)
     apply_apn();
 
     /* 应用持久化的选网配置（默认自动选择） */
+    modem_busy_kick();
     apply_operator_selection();
 
-    if (wait_registered()) {
+    bool registered = wait_registered();
+    if (registered) {
         log_line("网络已注册，模组就绪");
         s_ready = true;
         led_set(false);
@@ -557,6 +561,7 @@ static void do_init(bool power_cycle)
     /* 注册/附着过程中模组可能又把 +CNMI 清回默认值，这里强制复核一次 */
     s_sms_cfg_dirty = true;
     modem_sms_config_check();
+    return registered ? MODEM_RESET_READY : MODEM_RESET_UNREGISTERED;
 }
 
 /* 解析 +MPING: <result>,<ip>,<len>,<time>,<ttl> */
@@ -680,8 +685,7 @@ static void modem_worker(void *arg)
         job->result = NULL;
         switch (job->type) {
         case JOB_INIT:
-            do_init(true);
-            job->ok = s_ready;
+            job->reset_result = do_init(true);
             break;
         case JOB_SEND_SMS: {
             char pdu[1024];
@@ -774,8 +778,7 @@ static void modem_worker(void *arg)
         }
         case JOB_HARD_RESET:
             log_line("正在硬重启模组（EN 断电重启）...");
-            do_init(true);
-            job->ok = s_ready;
+            job->reset_result = do_init(true);
             break;
         case JOB_SOFT_RESET: {
             log_line("正在软重启模组（AT+CFUN=1,1）...");
@@ -785,8 +788,7 @@ static void modem_worker(void *arg)
             }
             /* 等模组自己重启；硬复位由 do_init(power_cycle) 负责，这里不再断电 */
             vTaskDelay(pdMS_TO_TICKS(cmd_ok ? 12000 : 2000));
-            do_init(!cmd_ok);
-            job->ok = s_ready;
+            job->reset_result = do_init(!cmd_ok);
             break;
         }
         }
@@ -978,33 +980,39 @@ char *modem_at(const char *cmd, uint32_t timeout_ms)
     return result;
 }
 
-static bool reset_job(modem_job_type_t type, uint32_t wait_ms)
+static modem_reset_result_t reset_job(modem_job_type_t type, uint32_t wait_ms)
 {
     modem_job_t *job = job_new(type);
     if (!job) {
-        return false;
+        return MODEM_RESET_FAILED;
     }
     submit_result_t rc = submit(job, wait_ms);
-    bool ok = rc == SUBMIT_OK && job->ok;
-    if (rc != SUBMIT_TIMEOUT) {
-        free(job);
+    if (rc == SUBMIT_TIMEOUT) {
+        return MODEM_RESET_TIMEOUT; /* worker 仍持有作业，不能把复位前的 ready 当结果 */
     }
-    return ok;
+    modem_reset_result_t result = rc == SUBMIT_OK ? job->reset_result : MODEM_RESET_FAILED;
+    free(job);
+    return result;
 }
 
 bool modem_hard_reset(uint32_t timeout_ms)
 {
-    return reset_job(JOB_HARD_RESET, timeout_ms);
+    return reset_job(JOB_HARD_RESET, timeout_ms) == MODEM_RESET_READY;
 }
 
-bool modem_soft_reset(uint32_t timeout_ms)
+modem_reset_result_t modem_soft_reset_ex(uint32_t timeout_ms)
 {
     return reset_job(JOB_SOFT_RESET, timeout_ms);
 }
 
+bool modem_soft_reset(uint32_t timeout_ms)
+{
+    return modem_soft_reset_ex(timeout_ms) == MODEM_RESET_READY;
+}
+
 bool modem_reinit(uint32_t timeout_ms)
 {
-    return reset_job(JOB_INIT, timeout_ms);
+    return reset_job(JOB_INIT, timeout_ms) == MODEM_RESET_READY;
 }
 
 bool modem_ping_ip(const char *ip, modem_ping_result_t *out, uint32_t timeout_ms)

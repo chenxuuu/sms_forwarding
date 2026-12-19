@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "esim_codec.h"
 #include "modem/at_client.h"
+#include "modem/modem.h"
 
 /* eUICC 的 ISD-R 应用标识（GSMA SGP.22 固定值） */
 #define ISD_R_AID_HEX "A0000005591010FFFFFFFF8900000100"
@@ -28,7 +29,6 @@
 
 static SemaphoreHandle_t s_lock;
 static char s_err[128];
-static bool s_probed;
 static bool s_probe_ok;
 static volatile bool s_busy;
 static int s_last_channel;
@@ -46,18 +46,32 @@ static esim_err_t fail(esim_err_t code, const char *fmt, ...)
 
 /* ---------- AT + APDU 通道 ---------- */
 
-static bool card_probe(void)
+/* 只缓存成功。模组上电、复位或卡未就绪时的失败不能禁用后续手动操作。 */
+static esim_err_t card_probe(void)
 {
-    if (s_probed) {
-        return s_probe_ok;
+    if (s_probe_ok) {
+        return ESIM_OK;
     }
-    s_probed = true;
-    s_probe_ok = at_command_ok("AT+CCHO=?", 3000) && at_command_ok("AT+CGLA=?", 3000);
-    if (!s_probe_ok) {
-        fail(ESIM_ERR_UNSUPPORTED, "模组不支持 eUICC 指令（AT+CCHO / AT+CGLA），无法管理 eSIM");
-        log_line("eSIM：模组不支持 AT+CCHO / AT+CGLA");
+    if (!modem_init_done()) {
+        return fail(ESIM_ERR_BUSY, "模组正在初始化，请稍后重试");
     }
-    return s_probe_ok;
+    static const char *const commands[] = {"AT+CCHO=?", "AT+CGLA=?"};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        char resp[128] = {0};
+        at_result_t r = at_command(commands[i], resp, sizeof(resp), 3000);
+        if (r == AT_RESULT_OK) {
+            continue;
+        }
+        /* 普通 ERROR、超时也可能只是一时未就绪。只对明确的不支持停止开机重试。 */
+        const char *cme = strstr(resp, "+CME ERROR:");
+        if (r == AT_RESULT_ERROR && cme &&
+            (atoi(cme + strlen("+CME ERROR:")) == 4 || strstr(cme, "operation not supported"))) {
+            return fail(ESIM_ERR_UNSUPPORTED, "模组不支持 eUICC 指令 %s", commands[i]);
+        }
+        return fail(ESIM_ERR_AT, "eSIM 能力探测失败（%s），请稍后重试", commands[i]);
+    }
+    s_probe_ok = true;
+    return ESIM_OK;
 }
 
 static esim_err_t lock_take(void)
@@ -126,17 +140,17 @@ esim_err_t esim_channel_open(const char *aid_hex, int *channel)
     free(line);
     if (ch <= 0) {
         if (flight_mode_on()) {
-            return fail(ESIM_ERR_UNSUPPORTED,
+            return fail(ESIM_ERR_AT,
                         "模组处于飞行模式（CFUN=4），请先关闭飞行模式再管理 eSIM");
         }
         if (busy) {
-            return fail(ESIM_ERR_UNSUPPORTED,
+            return fail(ESIM_ERR_BUSY,
                         "逻辑通道被占用（上次操作没关干净），请到「设备」页软重启模组后重试");
         }
         if (no_sim) {
-            return fail(ESIM_ERR_UNSUPPORTED, "模组读不到 SIM 卡，请检查卡片或重启模组");
+            return fail(ESIM_ERR_AT, "模组读不到 SIM 卡，请检查卡片或重启模组");
         }
-        return fail(ESIM_ERR_UNSUPPORTED,
+        return fail(ESIM_ERR_AT,
                     "打不开 eUICC 的逻辑通道（可能没插 eSIM，或模组不支持该卡）");
     }
     *channel = ch;
@@ -177,13 +191,11 @@ static esim_err_t transmit(int channel, const uint8_t *tx, size_t tx_len, uint8_
         return fail(ESIM_ERR_NOMEM, "内存不足，无法发送 APDU（最大连续块 %u 字节）",
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     }
-    char *tx_hex = cmd + 32;
-    esim_bin_to_hex(tx, tx_len, tx_hex, hex_len + 1);
     snprintf(cmd, 40, "AT+CGLA=%d,%u,\"", channel, (unsigned)hex_len);
 
-    /* snprintf 只写了前缀，把十六进制和收尾引号接上去 */
+    /* 在前缀后直接编码，避免长 APDU 在同一缓冲区内重叠复制。 */
     size_t prefix = strlen(cmd);
-    memcpy(cmd + prefix, tx_hex, hex_len);
+    esim_bin_to_hex(tx, tx_len, cmd + prefix, hex_len + 1);
     cmd[prefix + hex_len] = '"';
     cmd[prefix + hex_len + 1] = '\0';
 
@@ -293,6 +305,10 @@ static esim_err_t es10x_on(int channel, const uint8_t *req, size_t req_len, uint
     esim_err_t e = ESIM_OK;
 
     for (int round = 0; round < 24; round++) {
+        /* 每轮 AT 传输都有限时。长列表翻页也要续心跳，停在单次传输时仍可被守护发现。 */
+        if (round > 0 && modem_busy()) {
+            modem_busy_kick();
+        }
         size_t rx_len = 0;
         e = transmit(channel, apdu, apdu_len, rx, 300, &rx_len, &sw);
         if (e != ESIM_OK) {
@@ -467,10 +483,11 @@ esim_err_t esim_get_eid(char *out, size_t cap)
         return e;
     }
     s_busy = true;
-    if (!card_probe()) {
+    e = card_probe();
+    if (e != ESIM_OK) {
         s_busy = false;
         lock_give();
-        return ESIM_ERR_UNSUPPORTED;
+        return e;
     }
 
     uint8_t *resp = malloc(512);
@@ -497,10 +514,11 @@ int esim_list_profiles(esim_profile_t *out, int max)
         return e;
     }
     s_busy = true;
-    if (!card_probe()) {
+    e = card_probe();
+    if (e != ESIM_OK) {
         s_busy = false;
         lock_give();
-        return ESIM_ERR_UNSUPPORTED;
+        return e;
     }
 
     const size_t resp_cap = 4096;
@@ -547,10 +565,11 @@ esim_err_t esim_read_all(char *eid, size_t eid_cap, esim_profile_t *out, int max
         return e;
     }
     s_busy = true;
-    if (!card_probe()) {
+    e = card_probe();
+    if (e != ESIM_OK) {
         s_busy = false;
         lock_give();
-        return ESIM_ERR_UNSUPPORTED;
+        return e;
     }
 
     int channel = 0;
@@ -718,10 +737,11 @@ esim_err_t esim_delete_profile(const char *id)
         return e;
     }
     s_busy = true;
-    if (!card_probe()) {
+    e = card_probe();
+    if (e != ESIM_OK) {
         s_busy = false;
         lock_give();
-        return ESIM_ERR_UNSUPPORTED;
+        return e;
     }
 
     /* DeleteProfileRequest ::= [51] { profileIdentifier }
@@ -777,10 +797,11 @@ esim_err_t esim_enable_profile(const char *id, bool refresh, int *ecc)
         return e;
     }
     s_busy = true;
-    if (!card_probe()) {
+    e = card_probe();
+    if (e != ESIM_OK) {
         s_busy = false;
         lock_give();
-        return ESIM_ERR_UNSUPPORTED;
+        return e;
     }
 
     char trimmed[40];

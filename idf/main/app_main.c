@@ -168,6 +168,8 @@ void app_main(void)
         return;
     }
 
+    forwarder_boot_esim_notice(); /* 异步等模组就绪后推送 ICCID 与运营商列表 */
+
     s_boot_notice.ip_changed = ip_changed;
     snprintf(s_boot_notice.ip, sizeof(s_boot_notice.ip), "%s", ip);
     snprintf(s_boot_notice.last_ip, sizeof(s_boot_notice.last_ip), "%s",

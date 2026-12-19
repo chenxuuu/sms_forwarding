@@ -277,7 +277,7 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
   "name":"中国移动 主卡","provider":"CMCC","state":1,"class":2}],"message":""}
 ```
 
-- `supported`：模组是否支持 `AT+CCHO`/`AT+CGLA`（不支持时 `profiles` 为空、`message` 给原因）
+- `supported` 表示已成功探测到 `AT+CCHO` 和 `AT+CGLA`。初始化期间或探测暂时失败也可能为 false，详情见 `message`。
 - `state`：1 使用中 / 0 未启用 / -1 未知；`class`：0 测试 / 1 预置 / 2 运营 / -1 未知
 - `name`：优先用卡里的 profileName，其次昵称，最后运营商名或 ICCID
 
@@ -289,7 +289,8 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 {"success":true,"message":"已切换，模组正在重新注册网络（约 20 秒）"}
 ```
 
-成功后固件会在 2 秒后软重启模组（`AT+CFUN=1,1`）。失败时 `message` 是 eUICC 结果码的中文解释
+成功表示配置已启用、复位任务已创建，驻网结果请在设备状态页确认。固件在 2 秒后软重启模组（`AT+CFUN=1,1`）。
+若配置已启用但复位任务创建失败，返回 `success=false` 并提示手动重启模组。启用失败时 `message` 给出错误原因
 （找不到 / 状态不对 / 策略禁止 / CAT busy 等）；返回 5（CAT busy）会自动改用「不刷新」重试一次。
 
 表单再加 `action=delete` 时删除指定配置（`id` 同上）：

@@ -48,7 +48,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | `mailEnabled` | 邮件通道开关：`on`/`off`（不传则保持原值） |
 | `smtpServer` / `smtpPort` / `smtpUser` / `smtpPass` / `smtpSendTo` | 邮件通知 |
 | `adminPhone` | 管理员号码（可下发 `SMS:`/`RESET`/`RESETPASS` 命令） |
-| `selfPhone` | 本机（SIM 卡）号码，用于通知文案与 `{self_phone}` 模版变量；留空则每次启动尝试 `AT+CNUM` 自动获取 |
+| `selfPhone` | 手填的本机（SIM 卡）号码，用于通知文案与 `{self_phone}` 模版变量；留空则每次模组初始化尝试 `AT+CNUM` 自动获取，不写入配置 |
 | `numberBlackList` | 号码黑名单，换行分隔 |
 | `operatorMode` | 选网模式：0=自动（默认）/ 1=手动 |
 | `operatorCode` | 手动模式的 PLMN，5~6 位数字（如 46000） |
@@ -72,6 +72,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 有没有新版本由浏览器比对（见「固件升级」），设备端不再保存远端版本。
 `mail_enabled` 是邮件通道开关；`email_ok` 表示「开关打开且 SMTP 四项配置齐全」（即 config_mail_active），
 关闭后即便 SMTP 填好也不再发邮件。
+`self_phone` 是当前生效的本机号码（手填优先，否则为运行期自动检测值，可能为空）。
 
 模组字段来自网络守护的最近一次检测（每 60 秒）：
 `net_stat`（0 未注册未搜索 / 1 已注册本地 / 2 搜索中 / 3 被拒绝 / 4 未知 / 5 漫游 / -1 查询失败）、
@@ -81,7 +82,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 ### GET /config
 
 返回完整配置快照（含当前全部推送通道），前端据此渲染表单，避免服务端拼 HTML。
-另含本机号码 `self_phone`（`AT+CNUM` 自动获取或后台手填，可能为空）、
+另含手填的本机号码 `self_phone`（为空表示自动检测模式）、
 邮件开关 `mail_enabled`（布尔，缺省视为开启），以及选网字段 `operator_mode`（0 自动/1 手动）、`operator_code`（PLMN）、`operator_act`（0=2G/2=3G/7=LTE），
 和 APN 字段 `apn` / `apn_user` / `apn_pass`（`apn` 留空表示由模组按 SIM 自动选择）。
 网络字段 `net_static`（false=DHCP）、`net_ip` / `net_gw` / `net_mask` / `net_dns`。

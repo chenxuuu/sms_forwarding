@@ -182,9 +182,7 @@ static void mail_test_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctyp
     char ip[16] = {0};
     config_state_get_last_ip(ip, sizeof(ip));
     char self_phone[sizeof(((app_config_t *)0)->self_phone)] = {0};
-    app_config_t *cfg = config_lock();
-    snprintf(self_phone, sizeof(self_phone), "%s", cfg->self_phone);
-    config_unlock();
+    config_get_self_phone(self_phone, sizeof(self_phone));
 
     char body[384];
     snprintf(body, sizeof(body),

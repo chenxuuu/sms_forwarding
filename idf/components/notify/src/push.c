@@ -226,11 +226,9 @@ static void build_request(const push_channel_t *ch, const char *title, const cha
     util_json_escape(&s_msg, message ? message : "");
     util_json_escape(&s_time, timestamp ? timestamp : "");
 
-    /* 本机号码：来自配置（可由用户手填或启动时自动获取） */
+    /* 本机号码：手填优先，否则用当前 SIM 的运行期检测值 */
     char self_phone[sizeof(((app_config_t *)0)->self_phone)];
-    app_config_t *cfg = config_lock();
-    snprintf(self_phone, sizeof(self_phone), "%s", cfg->self_phone);
-    config_unlock();
+    config_get_self_phone(self_phone, sizeof(self_phone));
     util_json_escape(&s_phone, self_phone);
 
     build_texts(title ? title : "", message ? message : "", timestamp ? timestamp : "", self_phone,

@@ -813,8 +813,6 @@ esp_err_t handler_status(httpd_req_t *req)
     app_config_t *cfg = config_lock();
     bool email_ok = config_mail_active(cfg);
     bool mail_enabled = cfg->mail_enabled;
-    char self_phone[sizeof(((app_config_t *)0)->self_phone)];
-    snprintf(self_phone, sizeof(self_phone), "%s", cfg->self_phone);
     int push_count = 0;
     for (int i = 0; i < cfg->channel_count; i++) {
         if (config_push_channel_valid(&cfg->channels[i])) {
@@ -822,6 +820,9 @@ esp_err_t handler_status(httpd_req_t *req)
         }
     }
     config_unlock();
+
+    char self_phone[sizeof(((app_config_t *)0)->self_phone)];
+    config_get_self_phone(self_phone, sizeof(self_phone));
 
     ota_info_t ota;
     ota_get_info(&ota);

@@ -14,6 +14,7 @@
 #define NVS_NAMESPACE "sms_config"
 
 static app_config_t s_config;
+static char s_detected_self_phone[sizeof(s_config.self_phone)];
 static nvs_handle_t s_nvs;
 static nvs_handle_t s_state_nvs;
 static bool s_nvs_ready;
@@ -202,6 +203,23 @@ app_config_t *config_lock(void)
 void config_unlock(void)
 {
     xSemaphoreGiveRecursive(s_mutex);
+}
+
+void config_get_self_phone(char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return;
+    }
+    app_config_t *cfg = config_lock();
+    snprintf(out, cap, "%s", cfg->self_phone[0] ? cfg->self_phone : s_detected_self_phone);
+    config_unlock();
+}
+
+void config_set_detected_self_phone(const char *number)
+{
+    config_lock();
+    snprintf(s_detected_self_phone, sizeof(s_detected_self_phone), "%s", number ? number : "");
+    config_unlock();
 }
 
 void config_save_locked(void)

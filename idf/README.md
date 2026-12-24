@@ -148,10 +148,12 @@ http://sms-9e3c.local/     # 本机 MAC 9c:cc:01:c4:9e:3c → 后缀 9e3c
 
 ### 本机号码
 
-后台管理页可填写本机（SIM 卡）号码；留空时每次启动都会用 `AT+CNUM` 尝试自动读取，
-读不到就保持为空（国内不少卡没有写号码，属正常）。号码用途：
+后台管理页可填写本机（SIM 卡）号码，手填值优先且持久化；留空时每次模组初始化都会用 `AT+CNUM` 尝试自动读取，
+检测值仅保存在运行期，读不到就保持为空（国内不少卡没有写号码，属正常）。
+旧版本自动保存的号码无法与手填值区分，升级后若希望自动跟随 SIM 卡，请清空本机号码并保存一次。
+号码用途：
 
-- 钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 正文、Bark 的 body 末尾自动追加「本机号码: …」（未配置时省略）
+- 钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 正文、Bark 的 body 末尾自动追加「本机号码: …」（无有效号码时省略）
 - POST JSON 载荷多一个 `self_phone` 字段，GET 渠道多一个 `self_phone` 查询参数
 - 自定义模版可用 `{self_phone}` 占位符和 `{sender}` `{message}` `{timestamp}` 一起用
 

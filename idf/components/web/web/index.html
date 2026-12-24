@@ -478,7 +478,7 @@ body.chan-dirty main{padding-bottom:150px}
         <div class="field" style="margin-top:10px">
           <label>SIM 卡号码</label>
           <input id="selfPhone" inputmode="tel" placeholder="留空则由开机自动尝试读取">
-          <div class="tip" style="margin-top:4px">用于通知文案和自定义模版变量 {self_phone}；留空时每次启动都会尝试 AT+CNUM 自动获取，取不到就保持为空</div>
+          <div class="tip" style="margin-top:4px">用于通知文案和自定义模版变量 {self_phone}；手填优先，留空时每次模组初始化尝试 AT+CNUM 自动获取，不写入配置，取不到则为空</div>
         </div>
         <div class="row"><button class="btn pri" data-save="selfphone"><span class="spinner"></span>保存本机号码</button></div>
       </div>
@@ -2522,7 +2522,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     '清空内容': 'Clear',
     '激活码': 'Activation code',
     '生成导入命令': 'Generate import command',
-    '用于通知文案和自定义模版变量 {self_phone}；留空时每次启动都会尝试 AT+CNUM 自动获取，取不到就保持为空': 'Used in notifications and the {self_phone} template variable; when empty the device tries AT+CNUM on boot and stays blank if that fails',
+    '用于通知文案和自定义模版变量 {self_phone}；手填优先，留空时每次模组初始化尝试 AT+CNUM 自动获取，不写入配置，取不到则为空': 'Used in notifications and the {self_phone} template variable; manual values take precedence. If blank, AT+CNUM is tried on each modem initialization without saving the result, and stays blank if unavailable',
     '目标号码': 'Target number',
     '短信': 'SMS',
     '短信内容': 'Message',

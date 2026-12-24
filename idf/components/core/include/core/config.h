@@ -59,7 +59,7 @@ typedef struct {
     char smtp_pass[96];
     char smtp_to[96];
     char admin_phone[CFG_SMALL_LEN];
-    /* 本机（SIM 卡）号码：可在后台填写；为空时启动阶段尝试 AT+CNUM 自动获取 */
+    /* 本机号码的手动配置：为空时使用运行期 AT+CNUM 检测值 */
     char self_phone[24];
     push_channel_t *channels; /* 动态通道数组（堆上分配） */
     int channel_count;
@@ -106,6 +106,12 @@ void config_unlock(void);
 
 /** 在持锁状态下把当前配置写入 NVS。 */
 void config_save_locked(void);
+
+/** 复制实际生效的本机号码（手填优先，否则为运行期检测值），内部加锁。 */
+void config_get_self_phone(char *out, size_t cap);
+
+/** 更新运行期检测到的号码；NULL 或空字符串清除缓存，不写入 NVS。 */
+void config_set_detected_self_phone(const char *number);
 
 bool config_email_valid(const app_config_t *cfg);
 /** 邮件通道真正可用：开关打开且 SMTP 配置完整。 */

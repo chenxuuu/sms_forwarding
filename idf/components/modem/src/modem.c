@@ -373,25 +373,23 @@ static bool query_self_phone(char *out, size_t cap)
 }
 
 /**
- * 本机号码：用户没填时尝试从 SIM 卡自动读取并落盘；已填写则保留用户值，
+ * 本机号码：每次初始化从 SIM 卡读取到运行期缓存，不落盘；已填写则保留用户值，
  * 仅在两者不一致时提示，避免换卡后悄悄改掉手填的号码。
  */
 static void detect_self_phone(void)
 {
     char num[24] = {0};
     if (!query_self_phone(num, sizeof(num))) {
+        config_set_detected_self_phone(NULL);
         log_line("未能自动获取本机号码（AT+CNUM 无结果），可在后台「本机号码」手动填写");
         return;
     }
 
+    config_set_detected_self_phone(num);
     char configured_num[sizeof(((app_config_t *)0)->self_phone)] = {0};
     app_config_t *cfg = config_lock();
     snprintf(configured_num, sizeof(configured_num), "%s", cfg->self_phone);
     bool configured = configured_num[0] != '\0';
-    if (!configured) {
-        snprintf(cfg->self_phone, sizeof(cfg->self_phone), "%s", num);
-        config_save_locked();
-    }
     config_unlock();
 
     if (!configured) {
@@ -470,6 +468,7 @@ static void do_init(bool power_cycle)
 {
     s_ready = false;
     s_init_done = false;
+    config_set_detected_self_phone(NULL);
     s_expect_pdu = false;
     sms_assembler_reset();
 
@@ -530,7 +529,7 @@ static void do_init(bool power_cycle)
 
     apply_sms_config();
 
-    /* 本机号码：用户未配置时尝试自动读取，失败就保持为空 */
+    /* 本机号码：刷新运行期检测值，手填值始终优先 */
     detect_self_phone();
 
     /* 打开注册状态主动上报：小区切换/掉线会立刻在日志里出现 +CREG/+CEREG */
@@ -779,6 +778,7 @@ static void modem_worker(void *arg)
             break;
         case JOB_SOFT_RESET: {
             log_line("正在软重启模组（AT+CFUN=1,1）...");
+            config_set_detected_self_phone(NULL);
             bool cmd_ok = at_command_ok("AT+CFUN=1,1", 15000);
             if (!cmd_ok) {
                 log_line("软重启指令无应答，直接改为硬重启");

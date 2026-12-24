@@ -46,7 +46,7 @@ jobs:
             -e IDF_TARGET=esp32c3 \
             -e PROJECT_VER="${{ steps.ver.outputs.value }}" \
             "${{ steps.idf.outputs.image }}" \
-            /bin/bash -lc 'idf.py build && \
+            /bin/bash -lc 'idf.py -DPROJECT_VER="$PROJECT_VER" build && \
               cp build/sms_forwarder.bin build/sms_forwarder-ota.bin && \
               python -m esptool --chip esp32c3 merge_bin \
                 -o build/sms_forwarder-merged.bin \

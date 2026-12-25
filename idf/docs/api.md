@@ -144,6 +144,8 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/log` | 最近 200 行日志（JSON 字符串数组），单行超过 192 字节会从 UTF-8 字符边界截断；含 `AT> 命令 → 应答 [结果]` 格式的原始 AT 交互，前端可按「AT指令」过滤 |
+| GET | `/history` | 最近 8 条历史短信/原始 PDU（独立于现有配置 NVS 数据，重启后保留；字段含 `kind/sender/timestamp/text/raw_pdu/received_at`） |
+| POST | `/history` | 表单 `action=clear` 清空历史记录 |
 | GET | `/decode?pdu=<hex>` | 解析一条 SMS-DELIVER PDU，返回发送者/时间/文本/长短信信息 |
 | GET | `/selftest?url=<https地址>` | HTTPS 连通性自检（CA bundle / TLS / DNS），默认测试 baidu |
 | POST | `/push_test` | 用请求里的通道参数发一条测试消息，用于验证新通道是否可用 |

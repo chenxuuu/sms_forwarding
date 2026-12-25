@@ -75,6 +75,7 @@ esp_err_t handler_log(httpd_req_t *req);
 esp_err_t handler_status(httpd_req_t *req);
 esp_err_t handler_config(httpd_req_t *req);
 esp_err_t handler_decode(httpd_req_t *req);
+esp_err_t handler_history(httpd_req_t *req);
 esp_err_t handler_selftest(httpd_req_t *req);
 esp_err_t handler_favicon(httpd_req_t *req);
 esp_err_t handler_sendsms(httpd_req_t *req);

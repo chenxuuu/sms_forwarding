@@ -6,6 +6,7 @@
 
 #include "core/config.h"
 #include "core/log.h"
+#include "core/sms_history.h"
 #include "core/util.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -145,6 +146,7 @@ static void forwarder_task(void *arg)
 
 static void on_sms_complete(const char *sender, const char *text, const char *timestamp)
 {
+    sms_history_add(SMS_HISTORY_SMS, sender, timestamp, text, NULL);
     if (!s_queue) {
         return;
     }

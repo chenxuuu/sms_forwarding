@@ -683,6 +683,13 @@ body.chan-dirty main{padding-bottom:150px}
     </section>
 
     <section class="page" id="p-logs">
+      <div class="card" style="padding:12px 14px;margin-bottom:14px">
+        <div class="row" style="justify-content:space-between">
+          <div><b>历史短信</b><div class="tip">设备断网或所有通道失败时仍可在此查看，最多保存 8 条原始记录</div></div>
+          <button class="btn sm" id="historyClear">清空历史</button>
+        </div>
+        <div id="historyList" style="margin-top:10px"><div class="empty">加载中…</div></div>
+      </div>
       <div class="card" style="padding:12px 14px">
         <div class="row" style="justify-content:space-between">
           <div class="filters" id="fChips">
@@ -1187,7 +1194,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     }
     if (location.hash !== '#' + page) history.replaceState(null, '', '#' + page);
     movePill();
-    if (page === 'logs') { jumpToLogBottom(); refreshLogs(true); }
+    if (page === 'logs') { jumpToLogBottom(); refreshLogs(true); refreshHistory(); }
     if (page === 'keepalive') { loadTasks(); }
     if (page === 'device') loadFlightState();
     if (page === 'esim') loadEsim();
@@ -2376,6 +2383,23 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       updateFeed();
     }).catch(function(){});
   }
+  function refreshHistory(){
+    return api('/history').then(function(j){
+      var box = $('historyList');
+      if (!j || !j.success) { box.innerHTML = '<div class="empty">历史记录读取失败</div>'; return; }
+      if (!j.messages || !j.messages.length) { box.innerHTML = '<div class="empty">暂无历史记录</div>'; return; }
+      box.innerHTML = j.messages.map(function(r){
+        var title = r.kind === 1 ? '短信' : '原始 PDU';
+        var body = r.kind === 1 ? (r.text || '') : (r.raw_pdu || '');
+        var sender = r.sender ? esc(r.sender) : '未知';
+        var stamp = r.timestamp ? esc(r.timestamp) : '';
+        return '<div class="ev sms"><time>' + esc(title) + '</time><div class="txt"><b>' +
+          sender + '</b>' + (stamp ? ' · ' + stamp : '') +
+          '<div style="white-space:pre-wrap;word-break:break-all;margin-top:4px">' +
+          esc(body) + '</div></div></div>';
+      }).join('');
+    }).catch(function(){ $('historyList').innerHTML = '<div class="empty">历史记录读取失败</div>'; });
+  }
   function updateFeed(){
     var groups = [], cur = null;
     S.logs.slice(-60).forEach(function(l){
@@ -2948,6 +2972,13 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       $('otaHint').textContent = f ? (f.name + ' · ' + (f.size / 1048576).toFixed(2) + ' MB') : '只能上传 ota 包（约 1.3 MB）；升级中不要断电';
     });
     $('logPill').addEventListener('click', scrollBottom);
+    $('historyClear').addEventListener('click', function(){
+      if (!confirm('确定清空已保存的历史短信和原始 PDU？')) return;
+      api('/history', { method:'POST', body:'action=clear' }).then(function(j){
+        toast(j.message || (j.success ? '已清空' : '清空失败'), j.success ? 'ok' : 'err');
+        refreshHistory();
+      });
+    });
     $('logCopy').addEventListener('click', function(){
       copyText(S.logs.join(String.fromCharCode(10)), function(){ toast('已复制 ' + S.logs.length + ' 行日志', 'ok'); });
     });
@@ -2981,9 +3012,9 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     renderHistory();
     smsMeta();
     go((location.hash || '').replace('#', '') || 'overview');
-    loadStatus().then(otaAutoCheck); loadConfig(); loadTasks(); refreshLogs(true);
+    loadStatus().then(otaAutoCheck); loadConfig(); loadTasks(); refreshLogs(true); refreshHistory();
     setInterval(function(){ if (!document.hidden) loadStatus(); }, 8000);
-    setInterval(function(){ refreshLogs(false); }, 3000);
+    setInterval(function(){ refreshLogs(false); if (S.page === 'logs') refreshHistory(); }, 3000);
     setInterval(function(){
       if (S.status.uptime_s != null) { S.status.uptime_s++; $('vUp').textContent = fmtUp(S.status.uptime_s); }
     }, 1000);

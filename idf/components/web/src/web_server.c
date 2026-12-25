@@ -960,6 +960,8 @@ esp_err_t web_server_start(void)
     register_uri(s_server, "/at", HTTP_POST, handler_at);
     register_uri(s_server, "/log", HTTP_GET, handler_log);
     register_uri(s_server, "/decode", HTTP_GET, handler_decode);
+    register_uri(s_server, "/history", HTTP_GET, handler_history);
+    register_uri(s_server, "/history", HTTP_POST, handler_history);
     register_uri(s_server, "/status", HTTP_GET, handler_status);
     register_uri(s_server, "/config", HTTP_GET, handler_config);
     register_uri(s_server, "/selftest", HTTP_GET, handler_selftest);

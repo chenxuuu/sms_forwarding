@@ -6,6 +6,7 @@
 
 #include "core/config.h"
 #include "core/log.h"
+#include "core/sms_history.h"
 #include "core/util.h"
 #include "esp_check.h"
 #include "esp_timer.h"
@@ -90,6 +91,8 @@ static void handle_urc(const char *line)
                 free(msg);
                 return;
             }
+            sms_history_add(SMS_HISTORY_RAW_PDU, msg->sender, msg->timestamp,
+                            msg->text, line);
             log_line("收到短信 %s: %s（%s）", msg->sender, msg->text, msg->timestamp);
             sms_assembler_feed(msg);
             free(msg);

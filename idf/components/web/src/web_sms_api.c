@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "core/log.h"
+#include "core/sms_history.h"
 #include "core/sbuf.h"
 #include "core/util.h"
 #include "modem/modem.h"
@@ -130,5 +131,69 @@ esp_err_t handler_decode(httpd_req_t *req)
     char pdu[512] = {0};
     web_query_get(req, "pdu", pdu, sizeof(pdu));
     web_spawn_async(req, decode_async, pdu, "");
+    return ESP_OK;
+}
+
+/* ---- 历史短信与原始 PDU ---- */
+esp_err_t handler_history(httpd_req_t *req)
+{
+    if (!web_require_auth(req)) {
+        return ESP_OK;
+    }
+    if (req->method == HTTP_POST) {
+        char *body = web_read_body(req);
+        char action[16] = {0};
+        if (body) {
+            web_form_get(body, "action", action, sizeof(action));
+            free(body);
+        }
+        if (strcmp(action, "clear") != 0) {
+            web_send_json(req, false, "不支持的操作");
+            return ESP_OK;
+        }
+        esp_err_t err = sms_history_clear();
+        web_send_json(req, err == ESP_OK, err == ESP_OK ? "历史记录已清空" : "历史记录清空失败");
+        return ESP_OK;
+    }
+
+    sbuf_t out;
+    sbuf_init(&out);
+    sbuf_append(&out, "{\"success\":true,\"count\":");
+    sbuf_printf(&out, "%d,\"messages\":[", sms_history_count());
+    sms_history_record_t record;
+    bool first = true;
+    for (int i = 0; i < sms_history_count(); i++) {
+        if (!sms_history_get(i, &record)) {
+            continue;
+        }
+        if (!first) {
+            sbuf_append_char(&out, ',');
+        }
+        first = false;
+        sbuf_t sender, timestamp, text, raw;
+        sbuf_init(&sender);
+        sbuf_init(&timestamp);
+        sbuf_init(&text);
+        sbuf_init(&raw);
+        util_json_escape(&sender, record.sender);
+        util_json_escape(&timestamp, record.timestamp);
+        util_json_escape(&text, record.text);
+        util_json_escape(&raw, record.raw_pdu);
+        sbuf_printf(&out,
+                    "{\"kind\":%d,\"received_at\":%lld,\"sender\":\"%s\",\"timestamp\":\"%s\","
+                    "\"text\":\"%s\",\"raw_pdu\":\"%s\"}",
+                    (int)record.kind, (long long)record.received_at,
+                    sbuf_cstr(&sender), sbuf_cstr(&timestamp),
+                    sbuf_cstr(&text), sbuf_cstr(&raw));
+        sbuf_free(&sender);
+        sbuf_free(&timestamp);
+        sbuf_free(&text);
+        sbuf_free(&raw);
+    }
+    sbuf_append(&out, "]}");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+    httpd_resp_send(req, sbuf_cstr(&out), out.len);
+    sbuf_free(&out);
     return ESP_OK;
 }

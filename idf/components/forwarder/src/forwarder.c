@@ -104,42 +104,42 @@ static void handle_admin_command(const char *sender, const char *text)
     log_line("未知命令: %s", cmd);
 }
 
-static void forwarder_task(void *arg)
+static void forward_sms(const sms_event_t *ev)
 {
-    (void)arg;
-    sms_event_t *ev = malloc(sizeof(sms_event_t));
-    if (!ev) {
-        vTaskDelete(NULL);
+    log_line("=== 处理短信 ===");
+    log_line("发送者: %s", ev->sender);
+    log_line("时间戳: %s", ev->timestamp);
+    log_line("内容: %s", ev->text);
+    log_line("===============");
+
+    if (config_sender_blocked(ev->sender)) {
+        log_line("发送者在号码黑名单中，忽略该短信");
         return;
     }
 
+    if (config_sender_is_admin(ev->sender)) {
+        char trimmed[FWD_TEXT_MAX];
+        snprintf(trimmed, sizeof(trimmed), "%s", ev->text);
+        util_trim(trimmed);
+        if (util_starts_with(trimmed, "SMS:") || util_equals_ci(trimmed, "RESET") ||
+            util_equals_ci(trimmed, "RESETPASS")) {
+            handle_admin_command(ev->sender, ev->text);
+            return;
+        }
+    }
+
+    notify_sms(ev->sender, ev->text, ev->timestamp);
+}
+
+static void forwarder_task(void *arg)
+{
+    QueueHandle_t queue = arg;
     while (1) {
-        if (xQueueReceive(s_queue, ev, portMAX_DELAY) != pdTRUE) {
-            continue;
+        sms_event_t *ev;
+        if (xQueueReceive(queue, &ev, portMAX_DELAY) == pdTRUE) {
+            forward_sms(ev);
+            free(ev);
         }
-        log_line("=== 处理短信 ===");
-        log_line("发送者: %s", ev->sender);
-        log_line("时间戳: %s", ev->timestamp);
-        log_line("内容: %s", ev->text);
-        log_line("===============");
-
-        if (config_sender_blocked(ev->sender)) {
-            log_line("发送者在号码黑名单中，忽略该短信");
-            continue;
-        }
-
-        if (config_sender_is_admin(ev->sender)) {
-            char trimmed[FWD_TEXT_MAX];
-            snprintf(trimmed, sizeof(trimmed), "%s", ev->text);
-            util_trim(trimmed);
-            if (util_starts_with(trimmed, "SMS:") || util_equals_ci(trimmed, "RESET") ||
-                util_equals_ci(trimmed, "RESETPASS")) {
-                handle_admin_command(ev->sender, ev->text);
-                continue;
-            }
-        }
-
-        notify_sms(ev->sender, ev->text, ev->timestamp);
     }
 }
 
@@ -148,30 +148,41 @@ static void on_sms_complete(const char *sender, const char *text, const char *ti
     if (!s_queue) {
         return;
     }
-    sms_event_t ev = {0};
-    snprintf(ev.sender, sizeof(ev.sender), "%s", sender);
-    snprintf(ev.timestamp, sizeof(ev.timestamp), "%s", timestamp);
+    sms_event_t *ev = malloc(sizeof(*ev));
+    if (!ev) {
+        log_line("转发队列内存不足，丢弃短信");
+        return;
+    }
+    snprintf(ev->sender, sizeof(ev->sender), "%s", sender);
+    snprintf(ev->timestamp, sizeof(ev->timestamp), "%s", timestamp);
     /* 曾经的静默截断：正文超过 FWD_TEXT_MAX 时 snprintf 直接砍尾、不留痕迹，
      * 看起来就像“后面的段丢了”。至少打一行日志区分“转发层截断”与“合并没有收到段”。 */
     size_t text_len = strlen(text);
-    if (text_len >= sizeof(ev.text)) {
+    if (text_len >= sizeof(ev->text)) {
         log_line("合并正文 %u 字节，超过转发上限 %u，超长部分被截断（不是分段丢失）",
-                 (unsigned)text_len, (unsigned)sizeof(ev.text));
+                 (unsigned)text_len, (unsigned)sizeof(ev->text));
     }
-    snprintf(ev.text, sizeof(ev.text), "%s", text);
+    snprintf(ev->text, sizeof(ev->text), "%s", text);
+    /* 入队成功由 worker 释放。 */
     if (xQueueSend(s_queue, &ev, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(ev);
         log_line("转发队列已满，丢弃短信");
     }
 }
 
 void forwarder_init(void)
 {
-    s_queue = xQueueCreate(FWD_QUEUE_DEPTH, sizeof(sms_event_t));
-    if (!s_queue) {
+    QueueHandle_t queue = xQueueCreate(FWD_QUEUE_DEPTH, sizeof(sms_event_t *));
+    if (!queue) {
         log_line("转发队列创建失败");
         return;
     }
-    xTaskCreate(forwarder_task, "forwarder", 6144, NULL, 3, NULL);
+    if (xTaskCreate(forwarder_task, "forwarder", 6144, queue, 3, NULL) != pdPASS) {
+        vQueueDelete(queue);
+        log_line("转发任务创建失败");
+        return;
+    }
+    s_queue = queue;
     sms_assembler_init(on_sms_complete);
     log_line("短信转发策略已就绪");
 }

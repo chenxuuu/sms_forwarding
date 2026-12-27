@@ -37,16 +37,10 @@ static volatile int s_pending;
 
 static void notify_worker(void *arg)
 {
-    (void)arg;
-    notify_job_t *job = malloc(sizeof(notify_job_t));
-    if (!job) {
-        log_line("通知任务内存不足");
-        vTaskDelete(NULL);
-        return;
-    }
-
+    QueueHandle_t queue = arg;
     while (1) {
-        if (xQueueReceive(s_queue, job, portMAX_DELAY) != pdTRUE) {
+        notify_job_t *job;
+        if (xQueueReceive(queue, &job, portMAX_DELAY) != pdTRUE) {
             continue;
         }
         if (job->do_push) {
@@ -56,28 +50,37 @@ static void notify_worker(void *arg)
         if (job->do_email) {
             email_send(job->subject, job->body);
         }
+        free(job);
         __sync_sub_and_fetch(&s_pending, 1);
     }
 }
 
 void notify_init(void)
 {
-    s_queue = xQueueCreate(NOTIFY_QUEUE_DEPTH, sizeof(notify_job_t));
-    if (!s_queue) {
+    QueueHandle_t queue = xQueueCreate(NOTIFY_QUEUE_DEPTH, sizeof(notify_job_t *));
+    if (!queue) {
         log_line("通知队列创建失败");
         return;
     }
-    xTaskCreate(notify_worker, "notify", 8192, NULL, 3, NULL);
+    if (xTaskCreate(notify_worker, "notify", 8192, queue, 3, NULL) != pdPASS) {
+        vQueueDelete(queue);
+        log_line("通知任务创建失败");
+        return;
+    }
+    s_queue = queue;
     log_line("通知任务已启动");
 }
 
+/* 入队成功由 worker 释放，失败在这里释放。 */
 static void enqueue(notify_job_t *job)
 {
     if (!s_queue) {
+        free(job);
         return;
     }
     __sync_add_and_fetch(&s_pending, 1);
-    if (xQueueSend(s_queue, job, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    if (xQueueSend(s_queue, &job, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(job);
         __sync_sub_and_fetch(&s_pending, 1);
         log_line("通知队列已满，丢弃本次通知");
     }
@@ -112,7 +115,6 @@ void notify_sms(const char *sender, const char *message, const char *timestamp)
     snprintf(job->body, sizeof(job->body), "来自：%.40s，时间：%.24s，内容：%.1900s", sender,
              timestamp, message);
     enqueue(job);
-    free(job);
 }
 
 /* 通道是否符合本次筛选：ALL 全要，其余按是否依赖系统时间分两类 */
@@ -162,7 +164,6 @@ void notify_system_ex(const char *title, const char *body, push_time_filter_t fi
     strftime(job->timestamp, sizeof(job->timestamp), "%y/%m/%d %H:%M:%S", &tm_local);
 
     enqueue(job);
-    free(job);
 }
 
 void notify_system(const char *title, const char *body)
@@ -188,7 +189,6 @@ void notify_email(const char *subject, const char *body)
     snprintf(job->subject, sizeof(job->subject), "%s", subject);
     snprintf(job->body, sizeof(job->body), "%s", body);
     enqueue(job);
-    free(job);
 }
 
 bool notify_drain(uint32_t timeout_ms)

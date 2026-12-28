@@ -118,7 +118,7 @@ static void forward_sms(const sms_event_t *ev)
     }
 
     if (config_sender_is_admin(ev->sender)) {
-        char trimmed[40];
+        char trimmed[FWD_TEXT_MAX];
         snprintf(trimmed, sizeof(trimmed), "%s", ev->text);
         util_trim(trimmed);
         if (util_starts_with(trimmed, "SMS:") || util_equals_ci(trimmed, "RESET") ||

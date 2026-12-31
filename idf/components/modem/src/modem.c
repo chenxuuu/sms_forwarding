@@ -479,7 +479,7 @@ static bool set_sms_option(const char *cmd, const char *name)
 {
     int tries = 0;
     while (!at_command_ok(cmd, 1000)) {
-        if (++tries >= 5) {
+        if (++tries >= 3) {
             log_line("设置%s连续 %d 次失败，留待下次复核时重试", name, tries);
             s_sms_cfg_retry = true;
             s_sms_cfg_dirty = true;

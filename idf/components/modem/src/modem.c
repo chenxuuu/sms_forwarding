@@ -17,6 +17,7 @@
 #include "modem/modem_hw.h"
 #include "modem/pdu.h"
 #include "modem/sms_assembler.h"
+#include "reg_parse.h"
 
 #define MODEM_QUEUE_DEPTH 4
 #define MODEM_JOB_ARG_MAX 128
@@ -221,30 +222,7 @@ static bool reg_registered(const char *resp, int *eps_stat)
         if (!util_starts_with(line, "+CEREG:") && !util_starts_with(line, "+CREG:")) {
             continue;
         }
-        const char *colon = strchr(line, ':');
-        if (!colon) continue;
-        /* 查询应答格式 <n>,<stat>[,...]；URC 格式 <stat>[,...]（CREG=2 时 stat 后直接是 LAC） */
-        int first = -1, second = -1;
-        char fields[8][32] = {{0}};
-        int cnt = 0;
-        char f[128];
-        snprintf(f, sizeof(f), "%s", colon + 1);
-        char *fsave = NULL;
-        char *tok = strtok_r(f, ",", &fsave);
-        while (tok && cnt < 8) {
-            util_trim(tok);
-            snprintf(fields[cnt], sizeof(fields[cnt]), "%s", tok);
-            if (cnt == 0) first = atoi(fields[cnt]);
-            if (cnt == 1) second = atoi(fields[cnt]);
-            cnt++;
-            tok = strtok_r(NULL, ",", &fsave);
-        }
-        int stat = -1;
-        if (cnt >= 2 && fields[1][0] >= '0' && fields[1][0] <= '9') {
-            stat = second;           /* 查询应答：<n>,<stat> */
-        } else if (cnt >= 1) {
-            stat = first;            /* URC：<stat>,"<lac>",... */
-        }
+        int stat = parse_reg_line(line);
         /* 查询应答可能夹着 URC，与 registered 的判据一致，优先采用已注册状态。 */
         if (eps_stat && util_starts_with(line, "+CEREG:")) {
             if (stat == 1 || stat == 5 || *eps_stat < 0) *eps_stat = stat;

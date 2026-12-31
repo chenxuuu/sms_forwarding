@@ -25,11 +25,11 @@
 
 #include "core/config.h"
 #include "core/log.h"
-#include "core/util.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "modem/modem_hw.h"
+#include "reg_parse.h"
 
 #define NETMON_FIRST_DELAY_MS 30000    /* 启动后先等初始化，再开始检测 */
 #define NETMON_INIT_WAIT_MS 300000     /* 等初始化结束的上限 */
@@ -79,32 +79,6 @@ static void csq_text(int csq, char *out, size_t cap)
     } else {
         snprintf(out, cap, "信号 %d", csq);
     }
-}
-
-/** 查询应答为 <n>,<stat>，URC 为 <stat>[,"<lac>",...]。 */
-static int parse_reg_line(const char *line)
-{
-    const char *p = strchr(line, ':');
-    if (!p) {
-        return -1;
-    }
-    p++;
-    char buf[96];
-    size_t n = 0;
-    while (*p && *p != '\r' && *p != '\n' && n + 1 < sizeof(buf)) {
-        buf[n++] = *p++;
-    }
-    buf[n] = '\0';
-
-    char *save = NULL;
-    char *first = strtok_r(buf, ",", &save);
-    if (!first) return -1;
-    char *second = strtok_r(NULL, ",", &save);
-    if (second) {
-        util_trim(second);
-        if (second[0] >= '0' && second[0] <= '9') return atoi(second);
-    }
-    return atoi(first);
 }
 
 static int parse_reg_stat(const char *resp, const char *prefix)

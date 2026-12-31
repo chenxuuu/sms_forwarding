@@ -14,8 +14,22 @@
 #include "esim_codec.h"
 #include "modem/at_client.h"
 
-/* eUICC 的 ISD-R 应用标识（GSMA SGP.22 固定值） */
-#define ISD_R_AID_HEX "A0000005591010FFFFFFFF8900000100"
+/* eUICC 的 ISD-R 应用标识。GSMA SGP.22 只固定了第一条（标准 AID），
+ * 其余是各家实体 eSIM 卡自己的私有 AID —— Xesim / 5ber / eSIM.me 这些卡
+ * 用标准 AID 发 AT+CCHO 会直接回错，改成报自家的 AID 才打得开。
+ * 表与 OpenEUICC 的 DEFAULT_AID_LIST 一致，出处：
+ * https://euicc-manual.osmocom.org/docs/lpa/applet-id-oem/ */
+static const char *const ISDR_AID_LIST[] = {
+    "A0000005591010FFFFFFFF8900000100", /* GSMA SGP.22 标准 */
+    "A0000005591010000000008900000300", /* eSIM.me */
+    "A0000005591010FFFFFFFF8900050500", /* 5ber.eSIM */
+    "A0000005591010FFFFFFFF8900000177", /* Xesim */
+    "A000000559104C696E6B736669656C64", /* LinksField */
+    "A06573746B6D65FFFF4953442D522030", /* eSTK.me SE0 */
+    "A06573746B6D65FFFF4953442D522031", /* eSTK.me SE1 */
+    "A06573746B6D65FFFFFFFF4953442D52", /* eSTK.me AUX */
+};
+#define ISDR_AID_COUNT ((int)(sizeof(ISDR_AID_LIST) / sizeof(ISDR_AID_LIST[0])))
 
 /* +CGLA 单行应答上限（十六进制字符数）：es10x 的应答缓冲是 512 字节，
  * 转成十六进制再加 "+CGLA: <通道>,<长度>,\"" 前缀，1280 足够。
@@ -32,6 +46,7 @@ static bool s_probed;
 static bool s_probe_ok;
 static volatile bool s_busy;
 static int s_last_channel;
+static int s_isdr_aid;     /* 上次打通的 AID 下标，下次先试它 */
 
 /* ---------- 小工具 ---------- */
 
@@ -90,11 +105,15 @@ static bool flight_mode_on(void)
     return p && atoi(p + 6) == 4;
 }
 
-esim_err_t esim_channel_open(const char *aid_hex, int *channel)
+/* 通道打不开时留给调用方的线索位 */
+#define CCHO_BUSY 0x01    /* CME ERROR: 4 —— 逻辑通道被占用 */
+#define CCHO_NOSIM 0x02   /* CME ERROR: 10 —— 读不到卡 */
+#define CCHO_SILENT 0x04  /* 模组一个字节都没回（超时） */
+
+/** 发一条 AT+CCHO=<aid>：拿到通道号算成功，失败时把线索塞进 flags。
+ * attempts 是允许重发几次：只有跟在 CCHC 后面的那一次才需要重试。 */
+static esim_err_t ccho_open(const char *aid_hex, int *channel, unsigned *flags, int attempts)
 {
-    if (!aid_hex || !channel) {
-        return ESIM_ERR_ARG;
-    }
     char cmd[72];
     snprintf(cmd, sizeof(cmd), "AT+CCHO=\"%s\"", aid_hex);
     char *line = malloc(160);
@@ -103,9 +122,7 @@ esim_err_t esim_channel_open(const char *aid_hex, int *channel)
     }
     /* 有的模组回 "+CCHO: 1"，有的（ML307Y）只回一个光秃秃的通道号 */
     int ch = -1;
-    bool busy = false;
-    bool no_sim = false;
-    for (int attempt = 0; attempt < 2 && ch <= 0; attempt++) {
+    for (int attempt = 0; attempt < attempts && ch <= 0; attempt++) {
         if (attempt) {
             /* AT+CCHC 之后模组会补一条 "+CCHC" 主动上报，偶尔正好撞进下一次
              * CCHO 的应答窗口，导致拿不到通道号。隔 300 ms 再试一次即可。 */
@@ -117,31 +134,85 @@ esim_err_t esim_channel_open(const char *aid_hex, int *channel)
             ch = p ? atoi(p + 6) : atoi(line);
         }
         if (strstr(line, "CME ERROR: 4")) {
-            busy = true;
+            *flags |= CCHO_BUSY;
         }
         if (strstr(line, "CME ERROR: 10")) {
-            no_sim = true;
+            *flags |= CCHO_NOSIM;
+        }
+        if (!line[0]) {
+            *flags |= CCHO_SILENT;
         }
     }
     free(line);
     if (ch <= 0) {
-        if (flight_mode_on()) {
-            return fail(ESIM_ERR_UNSUPPORTED,
-                        "模组处于飞行模式（CFUN=4），请先关闭飞行模式再管理 eSIM");
-        }
-        if (busy) {
-            return fail(ESIM_ERR_UNSUPPORTED,
-                        "逻辑通道被占用（上次操作没关干净），请到「设备」页软重启模组后重试");
-        }
-        if (no_sim) {
-            return fail(ESIM_ERR_UNSUPPORTED, "模组读不到 SIM 卡，请检查卡片或重启模组");
-        }
-        return fail(ESIM_ERR_UNSUPPORTED,
-                    "打不开 eUICC 的逻辑通道（可能没插 eSIM，或模组不支持该卡）");
+        return ESIM_ERR_UNSUPPORTED;
     }
     *channel = ch;
     s_last_channel = ch;
     return ESIM_OK;
+}
+
+/** 通道打不开时的统一提示。 */
+static esim_err_t channel_open_fail(unsigned flags)
+{
+    if (flight_mode_on()) {
+        return fail(ESIM_ERR_UNSUPPORTED,
+                    "模组处于飞行模式（CFUN=4），请先关闭飞行模式再管理 eSIM");
+    }
+    if (flags & CCHO_BUSY) {
+        return fail(ESIM_ERR_UNSUPPORTED,
+                    "逻辑通道被占用（上次操作没关干净），请到「设备」页软重启模组后重试");
+    }
+    if (flags & CCHO_NOSIM) {
+        return fail(ESIM_ERR_UNSUPPORTED, "模组读不到 SIM 卡，请检查卡片或重启模组");
+    }
+    return fail(ESIM_ERR_UNSUPPORTED,
+                "打不开 eUICC 的逻辑通道（可能没插 eSIM，或模组不支持该卡）");
+}
+
+esim_err_t esim_channel_open(const char *aid_hex, int *channel)
+{
+    if (!aid_hex || !channel) {
+        return ESIM_ERR_ARG;
+    }
+    unsigned flags = 0;
+    esim_err_t e = ccho_open(aid_hex, channel, &flags, 2);
+    if (e == ESIM_OK) {
+        return ESIM_OK;
+    }
+    if (e == ESIM_ERR_NOMEM) {
+        return e;
+    }
+    return channel_open_fail(flags);
+}
+
+/**
+ * 打开 ISD-R 的逻辑通道：先试上次打通的那条 AID，再按内置表把各家实体 eSIM
+ * 的私有 AID 逐个试过去（标准 AID 在表头，普通 eUICC 的行为不变）。
+ */
+static esim_err_t isdr_channel_open(int *channel)
+{
+    for (int i = 0; i < ISDR_AID_COUNT; i++) {
+        const int idx = (s_isdr_aid + i) % ISDR_AID_COUNT;
+        unsigned flags = 0;
+        /* 只有第一条（紧跟在上次 CCHC 后面）值得重试，其余各家只发一次 */
+        esim_err_t e = ccho_open(ISDR_AID_LIST[idx], channel, &flags, i == 0 ? 2 : 1);
+        if (e == ESIM_OK) {
+            if (idx != s_isdr_aid) {
+                log_line("eSIM：ISD-R AID 命中 %s", ISDR_AID_LIST[idx]);
+                s_isdr_aid = idx;
+            }
+            return ESIM_OK;
+        }
+        if (e == ESIM_ERR_NOMEM) {
+            return e;
+        }
+        /* 通道被占 / 读不到卡 / 模组不回话都是模组层面的问题，换 AID 也一样 */
+        if (flags & (CCHO_BUSY | CCHO_NOSIM | CCHO_SILENT)) {
+            return channel_open_fail(flags);
+        }
+    }
+    return channel_open_fail(0);
 }
 
 int esim_last_channel(void)
@@ -360,7 +431,7 @@ static esim_err_t es10x_on(int channel, const uint8_t *req, size_t req_len, uint
 static esim_err_t es10x(const uint8_t *req, size_t req_len, uint8_t *out, size_t cap, size_t *out_len)
 {
     int channel = 0;
-    esim_err_t e = esim_channel_open(ISD_R_AID_HEX, &channel);
+    esim_err_t e = isdr_channel_open(&channel);
     if (e != ESIM_OK) {
         return e;
     }
@@ -554,7 +625,7 @@ esim_err_t esim_read_all(char *eid, size_t eid_cap, esim_profile_t *out, int max
     }
 
     int channel = 0;
-    e = esim_channel_open(ISD_R_AID_HEX, &channel);
+    e = isdr_channel_open(&channel);
     if (e != ESIM_OK) {
         s_busy = false;
         lock_give();

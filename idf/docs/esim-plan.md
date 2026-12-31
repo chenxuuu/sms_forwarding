@@ -44,11 +44,31 @@ ML307R 支持 ETSI TS 27.007 的 UICC 逻辑通道指令：
 
 ### 3.2 ISD-R
 
-eUICC 的卡内管理应用是 ISD-R，AID 固定：
+eUICC 的卡内管理应用是 ISD-R。GSMA SGP.22 规定的标准 AID 是：
 
 ```
 A0000005591010FFFFFFFF8900000100
 ```
+
+实体 eSIM 卡（Xesim / 5ber / eSIM.me / LinksField / eSTK.me）的 ISD-R 用的是各家
+自己的私有 AID，拿标准那条发 `AT+CCHO` 会直接回错。固件里内置了一张回退表（与
+OpenEUICC 的 `DEFAULT_AID_LIST` 一致，见
+<https://euicc-manual.osmocom.org/docs/lpa/applet-id-oem/>）：
+
+| AID | 卡片 |
+| --- | --- |
+| `A0000005591010FFFFFFFF8900000100` | GSMA 标准 |
+| `A0000005591010000000008900000300` | eSIM.me |
+| `A0000005591010FFFFFFFF8900050500` | 5ber.eSIM |
+| `A0000005591010FFFFFFFF8900000177` | Xesim |
+| `A000000559104C696E6B736669656C64` | LinksField |
+| `A06573746B6D65FFFF4953442D522030` | eSTK.me SE0 |
+| `A06573746B6D65FFFF4953442D522031` | eSTK.me SE1 |
+| `A06573746B6D65FFFFFFFF4953442D52` | eSTK.me AUX |
+
+标准 AID 仍排第一，普通 eUICC 的行为和以前一样；某条打通之后会把下标记下来，
+下次先试它。通道被占用（`CME ERROR: 4`）、读不到卡（`10`）、模组完全不回话（超时）
+属于模组层面的问题，换哪个 AID 都一样，直接停下来报错。
 
 ### 3.3 ES10x 命令
 

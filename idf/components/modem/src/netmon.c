@@ -81,13 +81,9 @@ static void csq_text(int csq, char *out, size_t cap)
     }
 }
 
-/** 解析 +CREG/+CEREG 查询应答中的 <stat>（格式 <n>,<stat>[,...]）。 */
-static int parse_reg_stat(const char *resp, const char *prefix)
+/** 查询应答为 <n>,<stat>，URC 为 <stat>[,"<lac>",...]。 */
+static int parse_reg_line(const char *line)
 {
-    const char *line = resp ? strstr(resp, prefix) : NULL;
-    if (!line) {
-        return -1;
-    }
     const char *p = strchr(line, ':');
     if (!p) {
         return -1;
@@ -100,17 +96,28 @@ static int parse_reg_stat(const char *resp, const char *prefix)
     }
     buf[n] = '\0';
 
-    int fields[4] = {-1, -1, -1, -1};
-    int cnt = 0;
     char *save = NULL;
-    for (char *tok = strtok_r(buf, ",", &save); tok && cnt < 4; tok = strtok_r(NULL, ",", &save)) {
-        util_trim(tok);
-        fields[cnt++] = atoi(tok);
+    char *first = strtok_r(buf, ",", &save);
+    if (!first) return -1;
+    char *second = strtok_r(NULL, ",", &save);
+    if (second) {
+        util_trim(second);
+        if (second[0] >= '0' && second[0] <= '9') return atoi(second);
     }
-    if (cnt >= 2) {
-        return fields[1];
+    return atoi(first);
+}
+
+static int parse_reg_stat(const char *resp, const char *prefix)
+{
+    /* 查询应答可能夹着 URC，和初始化一样优先采用已注册状态。 */
+    int best = -1;
+    const char *line = resp ? strstr(resp, prefix) : NULL;
+    while (line) {
+        int stat = parse_reg_line(line);
+        if (best < 0 || stat == 1 || stat == 5) best = stat;
+        line = strstr(line + 1, prefix);
     }
-    return cnt == 1 ? fields[0] : -1;
+    return best;
 }
 
 static int query_reg(const char *cmd, const char *prefix)

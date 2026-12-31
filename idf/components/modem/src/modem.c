@@ -26,6 +26,7 @@
 
 typedef enum {
     JOB_INIT = 0,
+    JOB_ML307A_REATTACH,
     JOB_SEND_SMS,
     JOB_HARD_RESET,
     JOB_SOFT_RESET,
@@ -52,6 +53,7 @@ static QueueHandle_t s_queue;
 static modem_job_t *job_new(modem_job_type_t type);
 static volatile bool s_ready;
 static volatile bool s_init_done;
+static bool s_ml307a_reattach_pending; /* 仅 modem worker 读写 */
 static char s_model[MODEM_MODEL_MAX];
 static char s_version[MODEM_VERSION_MAX];
 
@@ -270,8 +272,15 @@ static bool wait_detached(void)
     return false;
 }
 
-static bool ml307a_reattach(void)
+/* 初次注册和超时后补挂共用。调用前已确认注册，仅 EPS 漫游需要重挂。 */
+static bool ml307a_reattach(int stat)
 {
+    s_ml307a_reattach_pending = false;
+    if (stat != 5) {
+        log_line("ML307A 未确认漫游注册（CEREG stat=%d），跳过二次附着", stat);
+        return true;
+    }
+    s_ready = false;
     log_line("ML307A 短信接收兼容性处理: 重新附着网络");
     modem_busy_kick();
     bool detach_ok = at_command_ok("AT+CGATT=0", 10000);
@@ -295,6 +304,11 @@ static bool ml307a_reattach(void)
     } else {
         log_line("ML307A 二次附着未完整确认：detach=%d attach=%d registered=%d",
                  detach_ok && detached, attach_ok, registered);
+    }
+    /* 初始化末尾会统一复核 CNMI，延迟补挂时在这里复核。 */
+    if (s_init_done) {
+        s_sms_cfg_dirty = true;
+        modem_sms_config_check();
     }
     return registered;
 }
@@ -503,6 +517,7 @@ static void do_init(bool power_cycle)
 {
     s_ready = false;
     s_init_done = false;
+    s_ml307a_reattach_pending = false;
     config_set_detected_self_phone(NULL);
     s_expect_pdu = false;
     sms_assembler_reset();
@@ -581,11 +596,11 @@ static void do_init(bool power_cycle)
     int stat = -1;
     bool initially_registered = wait_registered(&stat, 30);
     bool registered = initially_registered;
-    if (registered && strcmp(s_model, "ML307A") == 0) {
-        if (stat == 5) {
-            registered = ml307a_reattach();
+    if (strcmp(s_model, "ML307A") == 0) {
+        if (initially_registered) {
+            registered = ml307a_reattach(stat);
         } else {
-            log_line("ML307A 未确认漫游注册（CEREG stat=%d），跳过二次附着", stat);
+            s_ml307a_reattach_pending = true;
         }
     }
 
@@ -731,6 +746,22 @@ static void modem_worker(void *arg)
         case JOB_INIT:
             do_init(true);
             job->ok = s_ready;
+            break;
+        case JOB_ML307A_REATTACH:
+            if (!s_ml307a_reattach_pending) {
+                job->ok = true;
+            } else if (!job->abandoned && modem_busy_try_begin()) {
+                /* 排队期间可能已切换飞行模式或网络，复核失败时保留待补挂标志。 */
+                char resp[128] = {0};
+                int stat = -1;
+                at_result_t rc = at_command("AT+CFUN?", resp, sizeof(resp), 3000);
+                const char *p = strstr(resp, "+CFUN:");
+                if (rc == AT_RESULT_OK && p && atoi(p + 6) == 1 &&
+                    wait_registered(&stat, 1) && (stat == 1 || stat == 5)) {
+                    job->ok = ml307a_reattach(stat);
+                }
+                modem_busy_end();
+            }
             break;
         case JOB_SEND_SMS: {
             char pdu[1024];
@@ -1040,6 +1071,12 @@ static bool reset_job(modem_job_type_t type, uint32_t wait_ms)
         free(job);
     }
     return ok;
+}
+
+bool modem_ml307a_reattach_if_needed(void)
+{
+    if (strcmp(modem_model(), "ML307A") != 0) return true;
+    return reset_job(JOB_ML307A_REATTACH, 90000);
 }
 
 bool modem_hard_reset(uint32_t timeout_ms)

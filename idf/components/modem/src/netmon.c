@@ -110,8 +110,8 @@ static bool at_ok(const char *cmd, uint32_t timeout_ms)
     return ok;
 }
 
-/** 采集一次基站连接状态（4 条 AT，约 1~2 秒，不产生任何资费）。 */
-static void net_check(modem_reg_t *r)
+/** 采集一次基站连接状态。返回 false 表示本轮采样已失效，暂不判断掉线或恢复。 */
+static bool net_check(modem_reg_t *r)
 {
     memset(r, 0, sizeof(*r));
     r->stat = -1;
@@ -122,7 +122,7 @@ static void net_check(modem_reg_t *r)
     free(resp);
     if (!r->at_ok) {
         s_last = *r;
-        return;
+        return true;
     }
 
     resp = modem_at("AT+CPIN?", 4000);
@@ -151,7 +151,18 @@ static void net_check(modem_reg_t *r)
     }
     free(resp);
 
+    /* CREG 可能先于 CEREG 注册并使模组就绪，仍需等 EPS 注册后复核一次。 */
+    static bool creg_only;
+    if (!r->flight && r->registered && (!modem_ready() || creg_only)) {
+        bool eps = cereg == 1 || cereg == 5;
+        if (eps && !modem_ml307a_reattach_if_needed()) {
+            log_line("ML307A 延迟注册复核未完成，跳过本轮检测");
+            return false;
+        }
+        creg_only = !eps;
+    }
     s_last = *r;
+    return true;
 }
 
 static bool wait_registered(uint32_t timeout_ms)
@@ -159,8 +170,7 @@ static bool wait_registered(uint32_t timeout_ms)
     int64_t deadline = esp_timer_get_time() / 1000 + timeout_ms;
     while (esp_timer_get_time() / 1000 < deadline) {
         modem_reg_t r;
-        net_check(&r);
-        if (r.registered) {
+        if (net_check(&r) && r.registered) {
             return true;
         }
         vTaskDelay(pdMS_TO_TICKS(8000));
@@ -287,7 +297,10 @@ static void netmon_task(void *arg)
         modem_sms_config_check();
 
         modem_reg_t r;
-        net_check(&r);
+        if (!net_check(&r)) {
+            vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
+            continue;
+        }
         char csq[24];
         csq_text(r.csq, csq, sizeof(csq));
 

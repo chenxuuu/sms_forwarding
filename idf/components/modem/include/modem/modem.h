@@ -34,6 +34,9 @@ bool modem_init_done(void);
 /** 供网络守护更新就绪状态（重连成功/确认掉线时调用）。 */
 void modem_set_ready(bool ready);
 
+/** 网络守护确认 EPS 注册后调用。ML307A 首次注册超时后补挂，返回是否仍可判为已注册。 */
+bool modem_ml307a_reattach_if_needed(void);
+
 /**
  * 模组独占操作窗口（切卡等自管复位与驻网等待的流程）：计数式，
  * modem_busy() 为「计数 > 0」。窗口内网络守护暂停自愈升级

@@ -87,7 +87,7 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
 
 ### modem（服务层）
 
-- 作业队列（初始化 / 发送短信 / 原始 AT / ping / HTTP 访问 / 软重启 / 硬重启），作业对象在堆上传递；
+- 作业队列（初始化 / ML307A 延迟补挂 / 发送短信 / 原始 AT / ping / HTTP 访问 / 软重启 / 硬重启），作业对象在堆上传递；
 - 初始化流程：EN 断电重启 → `AT` 握手 → `ATI` 识别型号 → `AT+CGACT=0,1`（ML307Y 跳过）
   → `apply_sms_config()`（`AT+CNMI=2,2,0,0,0` + `AT+CMGF=0`）→ `apply_apn()`
   → `AT+COPS`（按配置选网）→ `AT+CEREG?` 等注册 → 注册后再跑一次 `modem_sms_config_check()`；
@@ -106,6 +106,10 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
   → HTTPS 时 `AT+MHTTPCFG="ssl",0,1,0` → `AT+MHTTPCFG="encoding",0,1,1`（路径用 hex）
   → `AT+MHTTPREQUEST=0,1,0,<path hex>` → 等 `+MHTTPURC: "content"/"err"` → 删除实例；
   返回收到的 body 字节数。公网可达性取决于 SIM 运营商（默认 cloudflare 网址在国内蜂窝网络下常不可达）。
+- **ML307A 漫游二次附着**（#87、#89）：冷启动后即使已漫游注册，也可能收不到短信。
+  首次确认 `CEREG` 的 `stat=5` 时，`ml307a_reattach()` 执行 `AT+CGATT=0` / `AT+CGATT=1`，
+  再等注册、尝试 `AT+CGACT=0,1` 并复核 `+CNMI`。若初始化等待注册超时，netmon 检测到 EPS 注册后
+  由 modem 任务复核射频和注册状态。本地注册跳过重挂，漫游时补做一次。每次初始化最多重挂一次。
 - **ML307Y 禁止 CGACT**：这颗模组执行 `AT+CGACT=1,1` / `CGACT=0,1` 会触发重启，
   重启后可能长时间搜不到网。保号操作直接依赖注册后可用的数据连接，不手动开关。
 - 初始化时打开 `AT+CREG=2` / `AT+CEREG=2`，注册状态变化会以 URC 出现在日志里（相同状态去重）；

@@ -25,11 +25,11 @@
 
 #include "core/config.h"
 #include "core/log.h"
-#include "core/util.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "modem/modem_hw.h"
+#include "reg_parse.h"
 
 #define NETMON_FIRST_DELAY_MS 30000    /* 启动后先等初始化，再开始检测 */
 #define NETMON_INIT_WAIT_MS 300000     /* 等初始化结束的上限 */
@@ -81,36 +81,17 @@ static void csq_text(int csq, char *out, size_t cap)
     }
 }
 
-/** 解析 +CREG/+CEREG 查询应答中的 <stat>（格式 <n>,<stat>[,...]）。 */
 static int parse_reg_stat(const char *resp, const char *prefix)
 {
+    /* 查询应答可能夹着 URC，和初始化一样优先采用已注册状态。 */
+    int best = -1;
     const char *line = resp ? strstr(resp, prefix) : NULL;
-    if (!line) {
-        return -1;
+    while (line) {
+        int stat = parse_reg_line(line);
+        if (best < 0 || stat == 1 || stat == 5) best = stat;
+        line = strstr(line + 1, prefix);
     }
-    const char *p = strchr(line, ':');
-    if (!p) {
-        return -1;
-    }
-    p++;
-    char buf[96];
-    size_t n = 0;
-    while (*p && *p != '\r' && *p != '\n' && n + 1 < sizeof(buf)) {
-        buf[n++] = *p++;
-    }
-    buf[n] = '\0';
-
-    int fields[4] = {-1, -1, -1, -1};
-    int cnt = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(buf, ",", &save); tok && cnt < 4; tok = strtok_r(NULL, ",", &save)) {
-        util_trim(tok);
-        fields[cnt++] = atoi(tok);
-    }
-    if (cnt >= 2) {
-        return fields[1];
-    }
-    return cnt == 1 ? fields[0] : -1;
+    return best;
 }
 
 static int query_reg(const char *cmd, const char *prefix)
@@ -129,8 +110,8 @@ static bool at_ok(const char *cmd, uint32_t timeout_ms)
     return ok;
 }
 
-/** 采集一次基站连接状态（4 条 AT，约 1~2 秒，不产生任何资费）。 */
-static void net_check(modem_reg_t *r)
+/** 采集一次基站连接状态。返回 false 表示本轮采样已失效，暂不判断掉线或恢复。 */
+static bool net_check(modem_reg_t *r)
 {
     memset(r, 0, sizeof(*r));
     r->stat = -1;
@@ -141,7 +122,7 @@ static void net_check(modem_reg_t *r)
     free(resp);
     if (!r->at_ok) {
         s_last = *r;
-        return;
+        return true;
     }
 
     resp = modem_at("AT+CPIN?", 4000);
@@ -170,7 +151,18 @@ static void net_check(modem_reg_t *r)
     }
     free(resp);
 
+    /* CREG 可能先于 CEREG 注册并使模组就绪，仍需等 EPS 注册后复核一次。 */
+    static bool creg_only;
+    if (!r->flight && r->registered && (!modem_ready() || creg_only)) {
+        bool eps = cereg == 1 || cereg == 5;
+        if (eps && !modem_ml307a_reattach_if_needed()) {
+            log_line("ML307A 延迟注册复核未完成，跳过本轮检测");
+            return false;
+        }
+        creg_only = !eps;
+    }
     s_last = *r;
+    return true;
 }
 
 static bool wait_registered(uint32_t timeout_ms)
@@ -178,8 +170,7 @@ static bool wait_registered(uint32_t timeout_ms)
     int64_t deadline = esp_timer_get_time() / 1000 + timeout_ms;
     while (esp_timer_get_time() / 1000 < deadline) {
         modem_reg_t r;
-        net_check(&r);
-        if (r.registered) {
+        if (net_check(&r) && r.registered) {
             return true;
         }
         vTaskDelay(pdMS_TO_TICKS(8000));
@@ -306,7 +297,10 @@ static void netmon_task(void *arg)
         modem_sms_config_check();
 
         modem_reg_t r;
-        net_check(&r);
+        if (!net_check(&r)) {
+            vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
+            continue;
+        }
         char csq[24];
         csq_text(r.csq, csq, sizeof(csq));
 

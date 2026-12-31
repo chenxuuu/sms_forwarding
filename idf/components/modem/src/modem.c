@@ -305,11 +305,7 @@ static bool ml307a_reattach(int stat)
         log_line("ML307A 二次附着未完整确认：detach=%d attach=%d registered=%d",
                  detach_ok && detached, attach_ok, registered);
     }
-    /* 初始化末尾会统一复核 CNMI，延迟补挂时在这里复核。 */
-    if (s_init_done) {
-        s_sms_cfg_dirty = true;
-        modem_sms_config_check();
-    }
+    s_sms_cfg_dirty = true;
     return registered;
 }
 
@@ -1076,7 +1072,13 @@ static bool reset_job(modem_job_type_t type, uint32_t wait_ms)
 bool modem_ml307a_reattach_if_needed(void)
 {
     if (strcmp(modem_model(), "ML307A") != 0) return true;
-    return reset_job(JOB_ML307A_REATTACH, 90000);
+    bool ok = reset_job(JOB_ML307A_REATTACH, 90000);
+    /* 在 netmon 复核 CNMI，避免配置重试阻塞 worker 的硬重启作业。
+     * 即使未确认重新注册也要复核。若等待超时且模组仍忙，留到下轮。 */
+    if (s_sms_cfg_dirty && !modem_busy()) {
+        modem_sms_config_check();
+    }
+    return ok;
 }
 
 bool modem_hard_reset(uint32_t timeout_ms)

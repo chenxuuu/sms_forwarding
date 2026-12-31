@@ -25,11 +25,11 @@
 
 #include "core/config.h"
 #include "core/log.h"
-#include "core/util.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "modem/modem_hw.h"
+#include "reg_parse.h"
 
 #define NETMON_FIRST_DELAY_MS 30000    /* 启动后先等初始化，再开始检测 */
 #define NETMON_INIT_WAIT_MS 300000     /* 等初始化结束的上限 */
@@ -81,36 +81,17 @@ static void csq_text(int csq, char *out, size_t cap)
     }
 }
 
-/** 解析 +CREG/+CEREG 查询应答中的 <stat>（格式 <n>,<stat>[,...]）。 */
 static int parse_reg_stat(const char *resp, const char *prefix)
 {
+    /* 查询应答可能夹着 URC，和初始化一样优先采用已注册状态。 */
+    int best = -1;
     const char *line = resp ? strstr(resp, prefix) : NULL;
-    if (!line) {
-        return -1;
+    while (line) {
+        int stat = parse_reg_line(line);
+        if (best < 0 || stat == 1 || stat == 5) best = stat;
+        line = strstr(line + 1, prefix);
     }
-    const char *p = strchr(line, ':');
-    if (!p) {
-        return -1;
-    }
-    p++;
-    char buf[96];
-    size_t n = 0;
-    while (*p && *p != '\r' && *p != '\n' && n + 1 < sizeof(buf)) {
-        buf[n++] = *p++;
-    }
-    buf[n] = '\0';
-
-    int fields[4] = {-1, -1, -1, -1};
-    int cnt = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(buf, ",", &save); tok && cnt < 4; tok = strtok_r(NULL, ",", &save)) {
-        util_trim(tok);
-        fields[cnt++] = atoi(tok);
-    }
-    if (cnt >= 2) {
-        return fields[1];
-    }
-    return cnt == 1 ? fields[0] : -1;
+    return best;
 }
 
 static int query_reg(const char *cmd, const char *prefix)

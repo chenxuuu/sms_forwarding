@@ -60,6 +60,7 @@ static char s_version[MODEM_VERSION_MAX];
 
 static bool s_expect_pdu;
 static volatile bool s_sms_cfg_dirty = true; /* 需要复核 +CNMI（SIM 重新初始化后会丢） */
+static volatile bool s_sms_cfg_retry; /* 上次下发失败，单查 +CNMI 无法确认 CMGF */
 static int s_pdu_wait_lines;  /* +CMT 之后夹进来的非 PDU 行数 */
 static int64_t s_pdu_wait_ms; /* 开始等 PDU 的时刻 */
 static int s_last_urc_stat = -1;
@@ -473,20 +474,32 @@ static bool sms_config_intact(void)
     return mode == 2 && mt == 2;
 }
 
+/* 初始化和网络守护都会走这里，模组持续无应答时必须让调用方继续运行。 */
+static bool set_sms_option(const char *cmd, const char *name)
+{
+    int tries = 0;
+    while (!at_command_ok(cmd, 1000)) {
+        if (++tries >= 3) {
+            log_line("设置%s连续 %d 次失败，留待下次复核时重试", name, tries);
+            s_sms_cfg_retry = true;
+            s_sms_cfg_dirty = true;
+            return false;
+        }
+        log_line("设置%s失败，重试...", name);
+        led_blink(300);
+    }
+    return true;
+}
+
 /** 下发短信直报配置（CNMI 直报 + PDU 模式）。 */
 static void apply_sms_config(void)
 {
-    while (!at_command_ok("AT+CNMI=2,2,0,0,0", 1000)) {
-        log_line("设置短信上报失败，重试...");
-        led_blink(300);
-    }
+    if (!set_sms_option("AT+CNMI=2,2,0,0,0", "短信上报")) return;
     log_line("短信直报已开启（CNMI=2,2,0,0,0）");
 
-    while (!at_command_ok("AT+CMGF=0", 1000)) {
-        log_line("设置 PDU 模式失败，重试...");
-        led_blink(300);
-    }
+    if (!set_sms_option("AT+CMGF=0", "PDU 模式")) return;
     log_line("PDU 模式已设置（CMGF=0）");
+    s_sms_cfg_retry = false;
     s_sms_cfg_dirty = false;
 }
 
@@ -509,6 +522,10 @@ void modem_sms_config_check(void)
         return;
     }
     tick = 0;
+    if (s_sms_cfg_retry) {
+        apply_sms_config();
+        return;
+    }
     if (sms_config_intact()) {
         s_sms_cfg_dirty = false;
         return;

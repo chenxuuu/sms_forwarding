@@ -411,8 +411,9 @@ esp_err_t wifi_start(uint32_t timeout_ms)
 
     wifi_config_t wifi_cfg = {0};
     load_credentials();
-    strlcpy((char *)wifi_cfg.sta.ssid, s_ssid, sizeof(wifi_cfg.sta.ssid));
-    strlcpy((char *)wifi_cfg.sta.password, s_pass, sizeof(wifi_cfg.sta.password));
+    /* STA 字段为定长字节数组，填满时不需要字符串终止符。 */
+    memcpy(wifi_cfg.sta.ssid, s_ssid, strnlen(s_ssid, sizeof(wifi_cfg.sta.ssid)));
+    memcpy(wifi_cfg.sta.password, s_pass, strnlen(s_pass, sizeof(wifi_cfg.sta.password)));
     wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     if (strlen(s_pass) == 0) {
         wifi_cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;

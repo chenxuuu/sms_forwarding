@@ -289,15 +289,20 @@ static void reboot_task(void *arg)
 static esp_err_t handler_save(httpd_req_t *req)
 {
     char body[PORTAL_BODY_MAX];
-    int total = 0;
-    while (total < (int)sizeof(body) - 1) {
-        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
-        if (r <= 0) {
-            break;
-        }
-        total += r;
+    if (req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "配网表单过长");
+        return ESP_FAIL;
     }
-    body[total] = '\0';
+    size_t received = 0;
+    while (received < req->content_len) {
+        int count = httpd_req_recv(req, body + received, req->content_len - received);
+        if (count <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "配网表单接收不完整，请重新提交");
+            return ESP_FAIL;
+        }
+        received += (size_t)count;
+    }
+    body[received] = '\0';
 
     char ssid[33] = {0};
     char pass[65] = {0};
